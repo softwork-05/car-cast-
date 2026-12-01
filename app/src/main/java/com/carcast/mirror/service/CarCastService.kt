@@ -149,14 +149,21 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
         AirPlayDebugLogger.log("[SERVICE:LIFECYCLE] CarCastService created")
 
         try {
-            val prefs = getSharedPreferences("carcast_prefs", Context.MODE_PRIVATE)
+            val prefs = getSharedPreferences(DisplayConfig.PREFS_NAME, Context.MODE_PRIVATE)
             val savedName = prefs.getString("broadcast_name", null)
-            if (!savedName.isNullOrBlank()) {
-                _displayConfig.value = _displayConfig.value.copy(broadcastName = savedName)
-            }
+            val audioEnabled = prefs.getBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, false)
+            val savedVolume = prefs.getFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, 1.0f).coerceIn(0f, 1f)
+
+            _displayConfig.value = _displayConfig.value.copy(
+                broadcastName = if (!savedName.isNullOrBlank()) savedName else _displayConfig.value.broadcastName,
+                isAudioMuted = !audioEnabled,
+                audioVolume = savedVolume
+            )
 
             networkManager = NetworkManager(this)
-            audioTrack.init()
+            // Keep AudioTrack & AudioFocus completely uninitialized while Mirroring Audio is OFF (or idle)
+            audioTrack.setVolume(savedVolume)
+            audioTrack.setMuted(!audioEnabled)
 
             // Wire decoder resolution change listener
             videoDecoder.onResolutionChanged = { w, h ->
@@ -179,9 +186,10 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             // 2. Start Android Cast server immediately on 0.0.0.0:8080 (independent of Wi-Fi state)
             try {
                 androidCastServer = AndroidCastServer(this, 8080, this).apply {
+                    setReceiverAudioEnabled(!_displayConfig.value.isAudioMuted)
                     start()
                 }
-                AirPlayDebugLogger.log("[SERVICE:ANDROID] Android Cast Server started on port 8080")
+                AirPlayDebugLogger.log("[SERVICE:ANDROID] Android Cast Server started on port 8080 (audioEnabled=${!_displayConfig.value.isAudioMuted})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start AndroidCastServer on port 8080", e)
                 AirPlayDebugLogger.log("[SERVICE:ERROR] AndroidCastServer start error: ${e.message}")
@@ -251,10 +259,24 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
 
     fun updateDisplayConfig(config: DisplayConfig) {
         _displayConfig.value = config
-        audioTrack.setMuted(config.isAudioMuted)
+        val audioEnabled = !config.isAudioMuted
+
+        getSharedPreferences(DisplayConfig.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, audioEnabled)
+            .putFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, config.audioVolume.coerceIn(0f, 1f))
+            .apply()
+
         audioTrack.setVolume(config.audioVolume)
+        audioTrack.setMuted(config.isAudioMuted)
+        airplayEngine?.setVolume(config.audioVolume)
         airplayEngine?.setMuted(config.isAudioMuted)
         airplayEngine?.setAspectRatioMode(config.aspectRatioMode == AspectRatioMode.FIT)
+        androidCastServer?.setReceiverAudioEnabled(audioEnabled)
+
+        if (!audioEnabled) {
+            _androidDiagnostics.value = _androidDiagnostics.value.copy(audioActive = false)
+        }
     }
 
     fun updateStreamAspectRatio(aspect: Float) {
@@ -280,6 +302,9 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
         airplayEngine = engine
         val success = engine.start(devName, 7000)
 
+        engine.setVolume(_displayConfig.value.audioVolume)
+        engine.setMuted(_displayConfig.value.isAudioMuted)
+        engine.setAspectRatioMode(_displayConfig.value.aspectRatioMode == AspectRatioMode.FIT)
         activeSurface?.let { engine.setSurface(it) }
 
         if (success) {
@@ -348,7 +373,11 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
                     _androidDiagnostics.value = _androidDiagnostics.value.copy(
                         decoderInitialized = videoDecoder.isReady
                     )
-                    audioTrack.init()
+                    // Notify sender of current receiver audio state; never init AudioTrack while muted
+                    androidCastServer?.setReceiverAudioEnabled(!_displayConfig.value.isAudioMuted)
+                    if (_displayConfig.value.isAudioMuted) {
+                        audioTrack.stop()
+                    }
                     androidCastServer?.requestKeyframe()
                 } else {
                     airplayEngine?.setSurface(surface)
@@ -421,6 +450,7 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
     }
 
     override fun onAudioFrame(data: ByteArray, offset: Int, length: Int) {
+        if (_displayConfig.value.isAudioMuted) return
         if (!audioTrack.isAudioActive) {
             audioTrack.init()
         }
@@ -428,17 +458,23 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
     }
 
     override fun onAudioData(data: ByteArray, offset: Int, length: Int) {
+        if (_displayConfig.value.isAudioMuted) {
+            if (_androidDiagnostics.value.audioActive) {
+                _androidDiagnostics.value = _androidDiagnostics.value.copy(audioActive = false)
+            }
+            return
+        }
         if (!audioTrack.isAudioActive) {
             audioTrack.init()
         }
         audioTrack.playAudio(data, offset, length)
 
         val packets = audioTrack.packetsReceived.get()
-        if (packets == 1L || packets % 50L == 0L) {
+        if (packets == 1L || packets % 50L == 0L || !_androidDiagnostics.value.audioActive) {
             _androidDiagnostics.value = _androidDiagnostics.value.copy(
                 audioPacketsReceived = packets,
                 audioBytesReceived = audioTrack.bytesReceived.get(),
-                audioActive = true
+                audioActive = audioTrack.isAudioActive
             )
         }
     }

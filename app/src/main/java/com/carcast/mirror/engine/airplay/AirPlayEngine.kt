@@ -41,6 +41,14 @@ class AirPlayEngine(
     @Volatile
     private var isRunning = false
     @Volatile
+    private var isMuted = true
+    @Volatile
+    private var receiverVolume = 1.0f
+    @Volatile
+    private var lastClientGain = 1.0f
+    @Volatile
+    private var hasActiveAudioStream = false
+    @Volatile
     private var currentClientName = "iPhone"
     @Volatile
     var boundPort = 0
@@ -227,6 +235,7 @@ class AirPlayEngine(
         }
 
         isRunning = false
+        hasActiveAudioStream = false
         boundPort = 0
     }
 
@@ -247,7 +256,30 @@ class AirPlayEngine(
     }
 
     fun setMuted(muted: Boolean) {
-        audioRenderer.setClientGain(if (muted) 0f else 1f)
+        isMuted = muted
+        if (muted) {
+            audioRenderer.setClientGain(0f)
+            audioRenderer.stop()
+            Log.i(TAG, "[AIRPLAY:AUDIO] Mirroring audio OFF -> stopped native audio playout")
+        } else {
+            applyEffectiveGain()
+            if (isRunning && hasActiveAudioStream) {
+                audioRenderer.start()
+                Log.i(TAG, "[AIRPLAY:AUDIO] Mirroring audio ON -> resumed native audio playout")
+            }
+        }
+    }
+
+    fun setVolume(volume: Float) {
+        receiverVolume = volume.coerceIn(0f, 1f)
+        if (!isMuted) {
+            applyEffectiveGain()
+        }
+    }
+
+    private fun applyEffectiveGain() {
+        val effective = if (isMuted) 0f else (lastClientGain * receiverVolume).coerceIn(0f, 1f)
+        audioRenderer.setClientGain(effective)
     }
 
     // --- RaopCallbackHandler Callbacks ---
@@ -298,6 +330,7 @@ class AirPlayEngine(
     override fun onConnectionDestroy() {
         Log.i(TAG, "AirPlay client connection destroyed")
         AirPlayDebugLogger.log("[CONNECTION:DESTROY] Client disconnected")
+        hasActiveAudioStream = false
         videoRenderer.stopSession()
         audioRenderer.stop()
         listener.onClientDisconnected()
@@ -306,25 +339,36 @@ class AirPlayEngine(
     override fun onConnectionReset(reason: Int) {
         Log.i(TAG, "AirPlay connection reset: $reason")
         AirPlayDebugLogger.log("[CONNECTION:RESET] Reason: $reason")
+        hasActiveAudioStream = false
         videoRenderer.stopSession()
         audioRenderer.stop()
         listener.onClientDisconnected()
     }
 
     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
-        Log.i(TAG, "AirPlay audio format: ct=$ct, spf=$spf, usingScreen=$usingScreen")
+        Log.i(TAG, "AirPlay audio format: ct=$ct, spf=$spf, usingScreen=$usingScreen (isMuted=$isMuted)")
+        hasActiveAudioStream = true
         audioRenderer.setFormat(ct, spf)
-        audioRenderer.start()
+        if (!isMuted) {
+            applyEffectiveGain()
+            audioRenderer.start()
+        } else {
+            audioRenderer.setClientGain(0f)
+            audioRenderer.stop()
+        }
     }
 
     override fun onAudioTeardown() {
         Log.i(TAG, "AirPlay audio teardown")
+        hasActiveAudioStream = false
         audioRenderer.stop()
     }
 
     override fun onClientVolume(db: Float) {
-        val gain = if (db <= -144f) 0f else (10.0.pow(db.toDouble() / 20.0)).toFloat().coerceIn(0f, 1f)
-        audioRenderer.setClientGain(gain)
+        lastClientGain = if (db <= -144f) 0f else (10.0.pow(db.toDouble() / 20.0)).toFloat().coerceIn(0f, 1f)
+        if (!isMuted) {
+            applyEffectiveGain()
+        }
     }
 
     override fun onClientVolumeQuery(): Float = 0.0f

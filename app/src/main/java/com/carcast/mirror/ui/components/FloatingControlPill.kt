@@ -19,7 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.RotateRight
-import androidx.compose.material.icons.automirrored.filled.VolumeMute
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.FitScreen
@@ -32,8 +32,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.carcast.mirror.model.AspectRatioMode
@@ -61,8 +65,14 @@ fun FloatingControlPill(
     isSidePanelsEnabled: Boolean = false,
     onToggleSidePanels: (() -> Unit)? = null,
     onDisconnect: () -> Unit,
+    audioFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier
 ) {
+    val configuration = LocalConfiguration.current
+    val isWideScreen = configuration.screenWidthDp >= 600
+    val isAudioEnabled = !isMuted
+    val bgMusicSafeAmber = Color(0xFFFFB74D)
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn() + slideInVertically { -it },
@@ -74,9 +84,9 @@ fun FloatingControlPill(
                 .clip(RoundedCornerShape(30.dp))
                 .background(Color(0xE6161B22))
                 .border(1.dp, CardBorderActive, RoundedCornerShape(30.dp))
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = if (isWideScreen) 14.dp else 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (isWideScreen) 10.dp else 6.dp)
         ) {
             // Active Device Badge
             Box(
@@ -92,7 +102,7 @@ fun FloatingControlPill(
                 )
             }
 
-            if (!extraInfo.isNullOrBlank()) {
+            if (isWideScreen && !extraInfo.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
@@ -107,6 +117,51 @@ fun FloatingControlPill(
                 }
             }
 
+            // Mirroring Audio ON/OFF Pill (Prominent 1-tap toggle preserving Background Music when OFF)
+            val audioShape = if (isWideScreen) RoundedCornerShape(20.dp) else CircleShape
+            val audioTint = if (isAudioEnabled) NeonGreen else bgMusicSafeAmber
+            val audioFocusMod = if (audioFocusRequester != null) {
+                Modifier.focusRequester(audioFocusRequester)
+            } else {
+                Modifier
+            }
+
+            if (isWideScreen) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = audioFocusMod
+                        .clip(audioShape)
+                        .background(audioTint.copy(alpha = 0.14f))
+                        .border(1.dp, audioTint.copy(alpha = 0.7f), audioShape)
+                        .tvFocusRing(shape = audioShape, focusColor = Color.White)
+                        .clickable { onToggleMute() }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isAudioEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                        contentDescription = if (isAudioEnabled) "Mirroring Audio ON" else "Mirroring Audio OFF",
+                        tint = audioTint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isAudioEnabled) "Audio: ON" else "Audio: OFF",
+                        color = audioTint,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            } else {
+                PillIconButton(
+                    icon = if (isAudioEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                    tooltip = if (isAudioEnabled) "Mirroring Audio ON" else "Mirroring Audio OFF",
+                    tint = audioTint,
+                    borderColor = audioTint.copy(alpha = 0.7f),
+                    modifier = audioFocusMod,
+                    onClick = onToggleMute
+                )
+            }
+
             // Reverse Touch Control Toggle (Only active if touch is supported by the client protocol)
             if (isTouchSupported) {
                 PillIconButton(
@@ -115,7 +170,7 @@ fun FloatingControlPill(
                     tint = if (isTouchEnabled) NeonGreen else TextSecondary,
                     onClick = onToggleTouch
                 )
-            } else {
+            } else if (isWideScreen) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
@@ -154,15 +209,7 @@ fun FloatingControlPill(
                 onClick = onRotateScreen
             )
 
-            // Audio Mute Toggle
-            PillIconButton(
-                icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeMute else Icons.AutoMirrored.Filled.VolumeUp,
-                tooltip = if (isMuted) "Unmute" else "Mute",
-                tint = if (isMuted) ErrorRed else TextPrimary,
-                onClick = onToggleMute
-            )
-
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(2.dp))
 
             // Disconnect Button
             Box(
@@ -170,6 +217,7 @@ fun FloatingControlPill(
                     .size(32.dp)
                     .clip(CircleShape)
                     .background(ErrorRed.copy(alpha = 0.2f))
+                    .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                     .clickable { onDisconnect() },
                 contentAlignment = Alignment.Center
             ) {
@@ -189,13 +237,20 @@ private fun PillIconButton(
     icon: ImageVector,
     tooltip: String,
     tint: Color = TextPrimary,
+    borderColor: Color? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(32.dp)
             .clip(CircleShape)
             .background(Color(0xFF21262D))
+            .then(
+                if (borderColor != null) Modifier.border(1.dp, borderColor, CircleShape)
+                else Modifier
+            )
+            .tvFocusRing(shape = CircleShape, focusColor = Color.White)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {

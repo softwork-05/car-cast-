@@ -786,7 +786,8 @@ fun MobileSenderScreen(
 
                 DiagnosticRow(
                     label = "Internal Audio Stream:",
-                    value = if (senderState.audioCaptureActive) "Active • ${senderState.audioPacketsSent} pkts (${senderState.audioBytesSent / 1024} KB sent)"
+                    value = if (senderState.receiverAudioPaused) "Receiver Audio OFF (BG Music Mode)"
+                    else if (senderState.audioCaptureActive) "Active • ${senderState.audioPacketsSent} pkts (${senderState.audioBytesSent / 1024} KB sent)"
                     else if (senderState.audioRoute.contains("Phone Only")) "Phone Only (No Car Audio)"
                     else "Muted / Inactive",
                     valueColor = if (senderState.audioCaptureActive) NeonGreen else TextSecondary

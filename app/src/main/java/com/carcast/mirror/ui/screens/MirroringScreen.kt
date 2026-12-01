@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,10 +38,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.carcast.mirror.R
+import com.carcast.mirror.engine.PlatformHelper
 import com.carcast.mirror.model.AspectRatioMode
 import com.carcast.mirror.model.ConnectedClient
 import com.carcast.mirror.model.DeviceType
@@ -69,9 +78,12 @@ fun MirroringScreen(
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val isTv = remember { PlatformHelper.isAndroidTv(context) }
     var showControls by remember { mutableStateOf(true) }
     var lastInteractionTime by remember { mutableStateOf(System.currentTimeMillis()) }
     var isPaymentDialogOpen by remember { mutableStateOf(false) }
+    val audioFocusRequester = remember { FocusRequester() }
 
     val streamAspect by service.streamAspectRatio.collectAsState()
     val androidDiag by service.androidDiagnostics.collectAsState()
@@ -81,10 +93,15 @@ fun MirroringScreen(
         service.setAspectRatioMode(config.aspectRatioMode == AspectRatioMode.FIT)
     }
 
-    // Auto-hide floating pill after 4 seconds of inactivity
+    // Auto-hide floating pill after longer delay on TV remote use or 4s on touch
     LaunchedEffect(showControls, lastInteractionTime) {
         if (showControls) {
-            delay(4000)
+            if (isTv) {
+                try {
+                    audioFocusRequester.requestFocus()
+                } catch (_: Exception) {}
+            }
+            delay(if (isTv) 6000 else 4000)
             showControls = false
         }
     }
@@ -93,7 +110,30 @@ fun MirroringScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clipToBounds(),
+            .clipToBounds()
+            .focusable()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type == KeyEventType.KeyDown) {
+                    when (keyEvent.key) {
+                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter,
+                        Key.DirectionUp, Key.DirectionDown,
+                        Key.DirectionLeft, Key.DirectionRight, Key.Menu -> {
+                            lastInteractionTime = System.currentTimeMillis()
+                            if (!showControls) {
+                                showControls = true
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                        Key.Back, Key.Escape -> {
+                            if (showControls && !isPaymentDialogOpen) {
+                                showControls = false
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                    }
+                }
+                false
+            },
         contentAlignment = Alignment.Center
     ) {
         val containerWidth = maxWidth.value
@@ -245,7 +285,7 @@ fun MirroringScreen(
         // --- 3. Floating Auto-Hiding Control Pill (Top Center Edge) ---
         val extraInfo = if (client?.deviceType == DeviceType.ANDROID_CAST) {
             if (androidDiag.framesReceived > 0) {
-                val audioText = if (androidDiag.audioActive) " • Audio OK" else ""
+                val audioText = if (config.isAudioMuted) " • Audio OFF" else if (androidDiag.audioActive) " • Audio ON" else ""
                 "${androidDiag.streamWidth}x${androidDiag.streamHeight} • ${androidDiag.fps} FPS$audioText"
             } else {
                 "Waiting for video frames..."
@@ -285,6 +325,7 @@ fun MirroringScreen(
                 lastInteractionTime = System.currentTimeMillis()
             },
             onDisconnect = onDisconnect,
+            audioFocusRequester = audioFocusRequester,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 16.dp)

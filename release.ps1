@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     CarCast Mirror - Automated Release & GitHub Direct Publisher
 
@@ -312,6 +312,7 @@ SHA-256: $apkHash  CarCastMirror.apk
 ---
 
 ### ✨ Key Features & Improvements
+- 🔊 **Receiver Mirroring Audio ON/OFF (Background Music Mode)**: Added a persistent 1-tap speaker toggle to the Receiver top control bar & floating toolbar (defaulting to Audio OFF on first install). When OFF, live mirrored video and Reverse Touch continue smoothly without creating AudioTrack, acquiring `AUDIOFOCUS_GAIN`, muting global LCD volume, or interrupting Spotify/local car music. Includes Sender-side audio-skip signaling and full Android TV D-Pad remote focus support.
 - 🔄 **Resilient In-App Update Engine**: Manual HTTP 301/302/307/308 redirect follower across cloud CDNs (GitHub → Azure Blob Storage), HTTP status pre-checks (404/403/5xx), atomic temporary file streaming, sanitized error reporting (preventing raw SAS URLs from leaking into UI), "Open in Browser" direct fallback, and 1-tap download retry with fresh authentication tokens.
 - 📺 **Android TV & Google TV Full Support**: Native `LEANBACK_LAUNCHER` integration, TV remote D-Pad / OK / Back navigation, automatic TV Receiver mode, high-contrast 10-foot UI, and optional touchscreen hardware requirements.
 - 💻 **Windows PC Screen Mirroring Receiver**: Dedicated standalone desktop receiver for Windows 10/11 with W3C WebCodecs hardware GPU decoding, stereo PCM audio playback, bidirectional mouse reverse-touch control, and 1-click launcher.

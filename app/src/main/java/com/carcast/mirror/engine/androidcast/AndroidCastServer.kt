@@ -33,11 +33,31 @@ class AndroidCastServer(
 
     companion object {
         private const val TAG = "CarCast_AndroidServer"
+
+        fun buildAudioControlJson(enabled: Boolean): String =
+            """{"type":"audio_control","enabled":$enabled}"""
+
+        fun parseAudioControlEnabled(message: String): Boolean? {
+            if (!message.contains("audio_control")) return null
+            val match = Regex(""""enabled"\s*:\s*(true|false)""", RegexOption.IGNORE_CASE).find(message)
+                ?: return null
+            return match.groupValues[1].equals("true", ignoreCase = true)
+        }
+
+        fun isAudioPacket(data: ByteArray, length: Int = data.size): Boolean =
+            length > 2 && data.size >= length && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte()
     }
 
     private var wsServer: WsInternalServer? = null
     private var httpServerThread: Thread? = null
     private var isRunning = false
+    @Volatile
+    private var receiverAudioEnabled = false
+
+    fun setReceiverAudioEnabled(enabled: Boolean) {
+        receiverAudioEnabled = enabled
+        wsServer?.setReceiverAudioEnabled(enabled)
+    }
 
     fun start() {
         if (isRunning) return
@@ -47,6 +67,7 @@ class AndroidCastServer(
         try {
             wsServer = WsInternalServer(InetSocketAddress(port), listener).apply {
                 isReuseAddr = true
+                setReceiverAudioEnabled(receiverAudioEnabled)
                 start()
             }
             Log.i(TAG, "Android WebSocket Cast Receiver started on port $port")
@@ -188,6 +209,18 @@ class AndroidCastServer(
         private var activeClient: ConnectedClient? = null
         private var activeConn: WebSocket? = null
         private var hasStreamStarted = false
+        @Volatile
+        private var receiverAudioEnabled = false
+
+        fun setReceiverAudioEnabled(enabled: Boolean) {
+            receiverAudioEnabled = enabled
+            try {
+                activeConn?.send(buildAudioControlJson(enabled))
+                Log.i(TAG, "Sent receiver audio_control state to sender: enabled=$enabled")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to send audio_control: ${e.message}")
+            }
+        }
 
         fun broadcastTouch(json: String) {
             try {
@@ -219,6 +252,8 @@ class AndroidCastServer(
             activeClient?.let {
                 listener.onClientConnected(it)
             }
+            // Inform sender immediately whether receiver Mirroring Audio is ON or OFF
+            setReceiverAudioEnabled(receiverAudioEnabled)
         }
 
         override fun onClose(conn: WebSocket?, code: Int, reason: String?, remote: Boolean) {
@@ -257,8 +292,10 @@ class AndroidCastServer(
             bytes.get(data)
 
             // Demux audio packets: Tagged with "AU" prefix (ASCII 'A' and 'U')
-            if (length > 2 && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte()) {
-                listener.onAudioData(data, 2, length - 2)
+            if (isAudioPacket(data, length)) {
+                if (receiverAudioEnabled) {
+                    listener.onAudioData(data, 2, length - 2)
+                }
                 return
             }
 

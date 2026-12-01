@@ -86,6 +86,7 @@ fun SettingsDialog(
     var selectedQuality by remember { mutableStateOf(config.qualityProfile) }
     var showSidePanels by remember { mutableStateOf(config.showPaymentSidePanels) }
     var selectedAudioRoute by remember { mutableStateOf(config.audioOutputRoute) }
+    var mirroringAudioEnabled by remember { mutableStateOf(!config.isAudioMuted) }
     var audioVol by remember { mutableFloatStateOf(config.audioVolume) }
     var autoBoot by remember { mutableStateOf(config.autoStartOnBoot) }
     var touchControl by remember { mutableStateOf(config.isTouchControlEnabled) }
@@ -233,6 +234,32 @@ fun SettingsDialog(
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
+
+                // Receiver Mirroring Audio Toggle (Independent of video quality/resolution)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Mirroring Audio Output", color = TextPrimary, fontSize = 14.sp)
+                        Text(
+                            if (mirroringAudioEnabled)
+                                "Audio ON: Plays mirrored phone/AirPlay sound via LCD speakers."
+                            else
+                                "Audio OFF (Background Music Mode): Keeps existing LCD music/radio playing uninterrupted.",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = mirroringAudioEnabled,
+                        onCheckedChange = { mirroringAudioEnabled = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = ElectricCyan)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Audio Volume Slider
                 Row(
@@ -481,6 +508,7 @@ fun SettingsDialog(
                                     qualityProfile = selectedQuality,
                                     showPaymentSidePanels = showSidePanels,
                                     audioOutputRoute = selectedAudioRoute,
+                                    isAudioMuted = !mirroringAudioEnabled,
                                     audioVolume = audioVol,
                                     autoStartOnBoot = autoBoot
                                 )

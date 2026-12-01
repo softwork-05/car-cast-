@@ -31,6 +31,7 @@ import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.carcast.mirror.CarCastApplication
 import com.carcast.mirror.MainActivity
+import com.carcast.mirror.engine.androidcast.AndroidCastServer
 import com.carcast.mirror.model.AudioOutputRoute
 import com.carcast.mirror.model.QualityProfile
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +68,7 @@ data class SenderState(
     val bytesSent: Long = 0L,
     val reverseTouchActive: Boolean = false,
     val audioCaptureActive: Boolean = false,
+    val receiverAudioPaused: Boolean = false,
     val audioRoute: String = "Car LCD Only",
     val audioPacketsSent: Long = 0L,
     val audioBytesSent: Long = 0L,
@@ -105,6 +107,8 @@ class ScreenCaptureService : Service() {
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
     private val isAudioActive = AtomicBoolean(false)
+    @Volatile
+    private var receiverAudioEnabled = true
     private var activeAudioRoute: AudioOutputRoute = AudioOutputRoute.CAR_LCD_ONLY
     private var savedStreamVolume: Int = -1
     private var isPhoneSpeakerMutedByUs: Boolean = false
@@ -231,10 +235,12 @@ class ScreenCaptureService : Service() {
             wsClient = object : WebSocketClient(wsUri) {
                 override fun onOpen(handshakedata: ServerHandshake?) {
                     Log.i(TAG, "Connected to Car LCD WebSocket: $wsUri")
+                    receiverAudioEnabled = true
                     Handler(Looper.getMainLooper()).post {
                         _senderState.value = _senderState.value.copy(
                             status = SenderStatus.CONNECTED,
                             errorMessage = null,
+                            receiverAudioPaused = false,
                             reverseTouchActive = CarCastAccessibilityService.isRunning
                         )
                         initCodecAndCapture()
@@ -247,6 +253,8 @@ class ScreenCaptureService : Service() {
                     if (message == null) return
                     if (message.contains("request_keyframe")) {
                         requestKeyframeFromCodec()
+                    } else if (message.contains("audio_control")) {
+                        handleIncomingAudioControl(message)
                     } else if (message.contains("\"type\":\"key\"") || message.contains("type_text") || message.contains("\"action\":\"back\"") || message.contains("\"action\":\"home\"")) {
                         handleIncomingKeyEvent(message)
                     } else if (message.contains("touch")) {
@@ -362,10 +370,11 @@ class ScreenCaptureService : Service() {
             record.startRecording()
             isAudioActive.set(true)
             _senderState.value = _senderState.value.copy(
-                audioCaptureActive = true,
+                audioCaptureActive = receiverAudioEnabled,
+                receiverAudioPaused = !receiverAudioEnabled,
                 audioRoute = activeAudioRoute.displayName
             )
-            Log.i(TAG, "Internal AudioPlaybackCapture active (44.1kHz Stereo 16-bit PCM, route=${activeAudioRoute.displayName})")
+            Log.i(TAG, "Internal AudioPlaybackCapture active (44.1kHz Stereo 16-bit PCM, route=${activeAudioRoute.displayName}, receiverAudioEnabled=$receiverAudioEnabled)")
 
             audioThread = Thread({
                 val chunk = ByteArray(2048) // ~23ms chunks for low latency
@@ -379,7 +388,7 @@ class ScreenCaptureService : Service() {
                     } catch (e: Exception) {
                         break
                     }
-                    if (read > 0) {
+                    if (read > 0 && receiverAudioEnabled) {
                         val ws = wsClient
                         if (ws != null && ws.isOpen) {
                             // Tag with "AU" prefix (2 bytes) + audio PCM payload
@@ -403,7 +412,8 @@ class ScreenCaptureService : Service() {
                         _senderState.value = _senderState.value.copy(
                             audioPacketsSent = packetsSent,
                             audioBytesSent = bytesSent,
-                            audioCaptureActive = true
+                            audioCaptureActive = receiverAudioEnabled,
+                            receiverAudioPaused = !receiverAudioEnabled
                         )
                     }
                 }
@@ -439,7 +449,20 @@ class ScreenCaptureService : Service() {
             savedStreamVolume = -1
         }
 
-        _senderState.value = _senderState.value.copy(audioCaptureActive = false)
+        _senderState.value = _senderState.value.copy(
+            audioCaptureActive = false,
+            receiverAudioPaused = false
+        )
+    }
+
+    private fun handleIncomingAudioControl(message: String) {
+        val enabled = AndroidCastServer.parseAudioControlEnabled(message) ?: return
+        receiverAudioEnabled = enabled
+        Log.i(TAG, "[AUDIO:CTRL] Receiver Mirroring Audio toggled ${if (enabled) "ON" else "OFF"}")
+        _senderState.value = _senderState.value.copy(
+            receiverAudioPaused = !enabled,
+            audioCaptureActive = isAudioActive.get() && enabled
+        )
     }
 
     private fun handleIncomingTouchEvent(message: String) {
@@ -914,7 +937,8 @@ class ScreenCaptureService : Service() {
                                     bitrateKbps = currentBitrate,
                                     qualityProfileName = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName,
                                     reverseTouchActive = CarCastAccessibilityService.isRunning,
-                                    audioCaptureActive = isAudioActive.get()
+                                    audioCaptureActive = isAudioActive.get() && receiverAudioEnabled,
+                                    receiverAudioPaused = !receiverAudioEnabled
                                 )
                             }
                         }

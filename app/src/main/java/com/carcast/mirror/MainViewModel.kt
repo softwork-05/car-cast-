@@ -1,5 +1,6 @@
 package com.carcast.mirror
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.carcast.mirror.engine.NetworkInfoState
@@ -41,6 +42,19 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun initFromPrefs(context: Context) {
+        val prefs = context.getSharedPreferences(DisplayConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        val savedName = prefs.getString("broadcast_name", null)
+        // Default OFF on first installation so background music on Car LCD plays uninterrupted
+        val audioEnabled = prefs.getBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, false)
+        val savedVolume = prefs.getFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, 1.0f).coerceIn(0f, 1f)
+        _displayConfig.value = _displayConfig.value.copy(
+            broadcastName = if (!savedName.isNullOrBlank()) savedName else _displayConfig.value.broadcastName,
+            isAudioMuted = !audioEnabled,
+            audioVolume = savedVolume
+        )
+    }
+
     fun bindService(service: CarCastService) {
         viewModelScope.launch {
             service.connectionStatus.collect { status ->
@@ -74,9 +88,22 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun updateConfig(config: DisplayConfig, service: CarCastService?) {
+    fun updateConfig(config: DisplayConfig, service: CarCastService?, context: Context? = null) {
         _displayConfig.value = config
+        context?.let { ctx ->
+            ctx.getSharedPreferences(DisplayConfig.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, !config.isAudioMuted)
+                .putFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, config.audioVolume)
+                .apply()
+        }
         service?.updateDisplayConfig(config)
+    }
+
+    fun toggleMirroringAudio(service: CarCastService?, context: Context? = null) {
+        val current = _displayConfig.value
+        val updated = current.copy(isAudioMuted = !current.isAudioMuted)
+        updateConfig(updated, service, context)
     }
 
     fun updateDeviceName(name: String, service: CarCastService?) {

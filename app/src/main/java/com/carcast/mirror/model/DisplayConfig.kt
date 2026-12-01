@@ -34,7 +34,8 @@ data class DisplayConfig(
     val resolution: StreamResolution = StreamResolution.RES_1080P,
     val qualityProfile: QualityProfile = QualityProfile.AUTO,
     val rotationDegrees: Int = 0,
-    val isAudioMuted: Boolean = false,
+    // Default to Mirroring Audio OFF (isAudioMuted = true) to prioritize uninterrupted LCD background music
+    val isAudioMuted: Boolean = true,
     val audioVolume: Float = 1.0f,
     val autoStartOnBoot: Boolean = true,
     val keepScreenAwake: Boolean = true,
@@ -43,4 +44,13 @@ data class DisplayConfig(
     val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.CAR_LCD_ONLY,
     val gitHubRepo: String = "softwork-05/car-cast-",
     val broadcastName: String = "My Car LCD"
-)
+) {
+    val isMirroringAudioEnabled: Boolean
+        get() = !isAudioMuted
+
+    companion object {
+        const val PREFS_NAME = "carcast_prefs"
+        const val KEY_MIRRORING_AUDIO_ENABLED = "receiver_mirroring_audio_enabled"
+        const val KEY_RECEIVER_AUDIO_VOLUME = "receiver_audio_volume"
+    }
+}

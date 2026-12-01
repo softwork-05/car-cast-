@@ -25,6 +25,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CloudDownload
@@ -73,6 +75,7 @@ import com.carcast.mirror.ui.components.GlowingStatusRing
 import com.carcast.mirror.ui.components.InstructionStep
 import com.carcast.mirror.ui.components.QRCodeBitmapGenerator
 import com.carcast.mirror.ui.components.StepInstructionCard
+import com.carcast.mirror.ui.components.tvFocusRing
 import com.carcast.mirror.ui.theme.CardBorder
 import com.carcast.mirror.ui.theme.CardBorderActive
 import com.carcast.mirror.ui.theme.ElectricCyan
@@ -86,6 +89,7 @@ fun HomeScreen(
     status: ConnectionStatus,
     networkInfo: NetworkInfoState,
     displayConfig: DisplayConfig,
+    onToggleMirroringAudio: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenUpdates: () -> Unit,
     onEditDeviceName: () -> Unit,
@@ -185,6 +189,8 @@ fun HomeScreen(
                             Text(
                                 text = if (isCompact) {
                                     if (isServerListening) serverStatusText else "OFFLINE"
+                                } else if (screenWidth < 800.dp) {
+                                    if (isServerListening) serverStatusText else "OFFLINE"
                                 } else {
                                     if (isServerListening) "AIRPLAY: $serverStatusText • READY" else "AIRPLAY SERVER OFFLINE ($serverStatusText)"
                                 },
@@ -197,20 +203,71 @@ fun HomeScreen(
                     }
                 }
 
-                // Top Actions: Mode Switch, Bug Logger, Update Button & Settings
+                // Top Actions: Mirroring Audio ON/OFF, Mode Switch, Scan to Pay, Bug Logger, Update & Settings
+                val isAudioEnabled = !displayConfig.isAudioMuted
+                val audioBgAmber = Color(0xFFFFB74D)
+                val audioTint = if (isAudioEnabled) NeonGreen else audioBgAmber
+                val showExtendedPills = screenWidth >= 680.dp
+                val topIconSize = if (screenWidth < 400.dp) 32.dp else 36.dp
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (screenWidth < 400.dp) 4.dp else 6.dp)
                 ) {
+                    // Mirroring Audio ON/OFF Speaker Toggle (1-tap switch protecting LCD background music when OFF)
+                    if (showExtendedPills) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(audioTint.copy(alpha = 0.14f))
+                                .border(1.dp, audioTint.copy(alpha = 0.75f), RoundedCornerShape(20.dp))
+                                .tvFocusRing(shape = RoundedCornerShape(20.dp), focusColor = Color.White)
+                                .clickable { onToggleMirroringAudio() }
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isAudioEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                                contentDescription = if (isAudioEnabled) "Mirroring Audio ON" else "Mirroring Audio OFF (Background Music Mode)",
+                                tint = audioTint,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isAudioEnabled) "Audio: ON" else "Audio: OFF",
+                                color = audioTint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onToggleMirroringAudio,
+                            modifier = Modifier
+                                .size(topIconSize)
+                                .background(audioTint.copy(alpha = 0.14f), CircleShape)
+                                .border(1.dp, audioTint.copy(alpha = 0.75f), CircleShape)
+                                .tvFocusRing(shape = CircleShape, focusColor = Color.White)
+                        ) {
+                            Icon(
+                                imageVector = if (isAudioEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                                contentDescription = if (isAudioEnabled) "Mirroring Audio ON" else "Mirroring Audio OFF (Background Music Mode)",
+                                tint = audioTint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     // Mode Switcher (Phone Mode)
-                    if (isCompact) {
-                        // Compact Icon Button for small phone screens
+                    if (isCompact || !showExtendedPills) {
+                        // Compact Icon Button for small screens
                         IconButton(
                             onClick = onSwitchToSender,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(topIconSize)
                                 .background(ElectricCyan.copy(alpha = 0.15f), CircleShape)
                                 .border(1.dp, CardBorderActive, CircleShape)
+                                .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.PhoneAndroid,
@@ -228,6 +285,7 @@ fun HomeScreen(
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(Color(0xFF21262D))
                                 .border(1.dp, CardBorderActive, RoundedCornerShape(20.dp))
+                                .tvFocusRing(shape = RoundedCornerShape(20.dp), focusColor = Color.White)
                                 .clickable { onSwitchToSender() }
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                         ) {
@@ -247,13 +305,14 @@ fun HomeScreen(
                     }
 
                     // Scan to Pay Button (Prominent QR / Payment action)
-                    if (isCompact) {
+                    if (isCompact || screenWidth < 740.dp) {
                         IconButton(
                             onClick = { isPaymentDialogOpen = true },
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(topIconSize)
                                 .background(Color(0xFF1E293B), CircleShape)
                                 .border(1.dp, Color(0xFFFF9100), CircleShape)
+                                .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.QrCode,
@@ -270,6 +329,7 @@ fun HomeScreen(
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(Color(0xFF1E293B))
                                 .border(1.dp, Color(0xFFFF9100), RoundedCornerShape(20.dp))
+                                .tvFocusRing(shape = RoundedCornerShape(20.dp), focusColor = Color.White)
                                 .clickable { isPaymentDialogOpen = true }
                                 .padding(horizontal = 9.dp, vertical = 6.dp)
                         ) {
@@ -292,9 +352,10 @@ fun HomeScreen(
                     IconButton(
                         onClick = { isLogDialogOpen = true },
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(topIconSize)
                             .background(Color(0xFF161B22), CircleShape)
                             .border(1.dp, CardBorder, CircleShape)
+                            .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                     ) {
                         Icon(
                             imageVector = Icons.Default.BugReport,
@@ -309,9 +370,10 @@ fun HomeScreen(
                         IconButton(
                             onClick = onOpenUpdates,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(topIconSize)
                                 .background(Color(0xFF161B22), CircleShape)
                                 .border(1.dp, if (hasUpdate) NeonGreen else CardBorder, CircleShape)
+                                .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.CloudDownload,
@@ -334,9 +396,10 @@ fun HomeScreen(
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(topIconSize)
                             .background(Color(0xFF161B22), CircleShape)
                             .border(1.dp, CardBorder, CircleShape)
+                            .tvFocusRing(shape = CircleShape, focusColor = Color.White)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Settings,
@@ -366,6 +429,7 @@ fun HomeScreen(
                         displayConfig = displayConfig,
                         portalUrl = portalUrl,
                         qrBitmap = qrBitmap,
+                        onToggleMirroringAudio = onToggleMirroringAudio,
                         onEditDeviceName = onEditDeviceName,
                         onOpenPayment = { isPaymentDialogOpen = true }
                     )
@@ -418,6 +482,7 @@ fun HomeScreen(
                             displayConfig = displayConfig,
                             portalUrl = portalUrl,
                             qrBitmap = qrBitmap,
+                            onToggleMirroringAudio = onToggleMirroringAudio,
                             onEditDeviceName = onEditDeviceName,
                             onOpenPayment = { isPaymentDialogOpen = true },
                             modifier = Modifier
@@ -557,6 +622,7 @@ private fun StatusAndNetworkCard(
     displayConfig: DisplayConfig,
     portalUrl: String,
     qrBitmap: Bitmap?,
+    onToggleMirroringAudio: () -> Unit,
     onEditDeviceName: () -> Unit,
     onOpenPayment: () -> Unit,
     modifier: Modifier = Modifier
@@ -664,7 +730,9 @@ private fun StatusAndNetworkCard(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.clickable { onEditDeviceName() }
+                        modifier = Modifier
+                            .tvFocusRing(shape = RoundedCornerShape(6.dp), focusColor = Color.White)
+                            .clickable { onEditDeviceName() }
                     ) {
                         Text(
                             text = displayConfig.broadcastName,
@@ -681,6 +749,46 @@ private fun StatusAndNetworkCard(
                             modifier = Modifier.size(13.dp)
                         )
                     }
+                }
+
+                // Mirroring Audio Status & Quick Toggle Row (Background Music Mode vs Phone Audio Mode)
+                val isAudioOn = !displayConfig.isAudioMuted
+                val audioColor = if (isAudioOn) NeonGreen else Color(0xFFFFB74D)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(audioColor.copy(alpha = 0.08f))
+                        .tvFocusRing(shape = RoundedCornerShape(8.dp), focusColor = Color.White)
+                        .clickable { onToggleMirroringAudio() }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isAudioOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = null,
+                            tint = audioColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Mirroring Audio:",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Text(
+                        text = if (isAudioOn) "ON (Phone Audio)" else "OFF (BG Music Mode)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = audioColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -756,6 +864,7 @@ private fun StatusAndNetworkCard(
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color(0xFF131B2A))
                     .border(1.dp, Color(0xFFFF9100).copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    .tvFocusRing(shape = RoundedCornerShape(10.dp), focusColor = Color.White)
                     .clickable { onOpenPayment() }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,

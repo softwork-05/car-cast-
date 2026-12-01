@@ -13,6 +13,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Low-latency PCM receiver audio player for CarCast Android mirroring.
+ *
+ * Audio isolation guarantees:
+ * - Never initializes AudioTrack or requests AudioFocus while [isMuted] is true
+ *   (Background Music Mode), ensuring Car LCD background music/radio/Spotify plays uninterrupted.
+ * - Immediately stops/releases AudioTrack, clears queued frames, and abandons AudioFocus when muted.
+ * - Never modifies global device media volume or dispatches media pause keys to other apps.
+ */
 class LowLatencyAudioTrack(private val context: Context? = null) {
 
     companion object {
@@ -24,9 +33,16 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
         private const val TARGET_JITTER_DEPTH = 6 // ~70ms target jitter buffer
     }
 
+    private val stateLock = Any()
     private var audioTrack: AudioTrack? = null
     private val isPlaying = AtomicBoolean(false)
-    private var isMuted = false
+
+    // Default to muted (Audio OFF — Background Music Mode) until explicitly enabled by user config
+    @Volatile
+    var isMuted: Boolean = true
+        private set
+
+    @Volatile
     private var currentVolume = 1.0f
 
     // Audio Focus
@@ -42,70 +58,88 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
     val packetsPlayed = AtomicLong(0L)
 
     val isAudioActive: Boolean
-        get() = isPlaying.get() && audioTrack != null
+        get() = isPlaying.get() && audioTrack != null && !isMuted
+
+    val hasAudioFocus: Boolean
+        get() = audioFocusRequest != null
 
     fun init() {
-        try {
-            stop()
-
-            val minBufferSize = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
-            // Use 3x minBufferSize to prevent underruns on varied Android hardware
-            val bufferSize = maxOf(minBufferSize * 3, 8192)
-
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-
-            val format = AudioFormat.Builder()
-                .setSampleRate(SAMPLE_RATE)
-                .setChannelMask(CHANNEL_CONFIG)
-                .setEncoding(AUDIO_FORMAT)
-                .build()
-
-            // Request AudioFocus for Automotive Head Units
-            requestAudioFocus(attributes)
-
-            audioTrack = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                AudioTrack.Builder()
-                    .setAudioAttributes(attributes)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(bufferSize)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-            } else {
-                @Suppress("DEPRECATION")
-                AudioTrack(
-                    AudioManager.STREAM_MUSIC,
-                    SAMPLE_RATE,
-                    CHANNEL_CONFIG,
-                    AUDIO_FORMAT,
-                    bufferSize,
-                    AudioTrack.MODE_STREAM
-                )
+        synchronized(stateLock) {
+            if (isMuted) {
+                Log.i(TAG, "[AUDIO:OFF] Skipping AudioTrack creation and AudioFocus request (Background Music Mode)")
+                stopInternal()
+                return
             }
-
-            if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioTrack failed to initialize (state=${audioTrack?.state})")
+            if (isPlaying.get() && audioTrack != null) {
                 return
             }
 
-            audioTrack?.play()
-            isPlaying.set(true)
-            setVolume(currentVolume)
-            setMuted(isMuted)
+            try {
+                stopInternal()
 
-            // Start dedicated background playback thread
-            startPlaybackThread()
+                val minBufferSize = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
+                // Use 3x minBufferSize to prevent underruns on varied Android hardware
+                val bufferSize = maxOf(minBufferSize * 3, 8192)
 
-            Log.i(TAG, "LowLatencyAudioTrack initialized and playing (44.1kHz Stereo PCM, bufferSize=$bufferSize)")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize AudioTrack: ${e.message}", e)
+                val attributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+
+                val format = AudioFormat.Builder()
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(CHANNEL_CONFIG)
+                    .setEncoding(AUDIO_FORMAT)
+                    .build()
+
+                // Request AudioFocus ONLY when Mirroring Audio is explicitly ON and ready to play
+                requestAudioFocus(attributes)
+
+                val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(attributes)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                } else {
+                    @Suppress("DEPRECATION")
+                    AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        SAMPLE_RATE,
+                        CHANNEL_CONFIG,
+                        AUDIO_FORMAT,
+                        bufferSize,
+                        AudioTrack.MODE_STREAM
+                    )
+                }
+
+                audioTrack = track
+
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    Log.e(TAG, "AudioTrack failed to initialize (state=${track.state})")
+                    stopInternal()
+                    return
+                }
+
+                track.setVolume(currentVolume)
+                track.play()
+                isPlaying.set(true)
+
+                // Start dedicated background playback thread with empty queue (zero stale backlog)
+                startPlaybackThread()
+
+                Log.i(TAG, "LowLatencyAudioTrack initialized and playing (44.1kHz Stereo PCM, bufferSize=$bufferSize)")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize AudioTrack: ${e.message}", e)
+                stopInternal()
+            }
         }
     }
 
     private fun requestAudioFocus(attributes: AudioAttributes) {
+        if (isMuted) return
         val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -115,12 +149,17 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
                     .setOnAudioFocusChangeListener { focusChange ->
                         Log.d(TAG, "AudioFocus changed: $focusChange")
                         when (focusChange) {
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                try { audioTrack?.setVolume(currentVolume * 0.25f) } catch (_: Exception) {}
+                            }
                             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                             AudioManager.AUDIOFOCUS_LOSS -> {
-                                audioTrack?.setVolume(0f)
+                                try { audioTrack?.setVolume(0f) } catch (_: Exception) {}
                             }
                             AudioManager.AUDIOFOCUS_GAIN -> {
-                                if (!isMuted) audioTrack?.setVolume(currentVolume)
+                                if (!isMuted) {
+                                    try { audioTrack?.setVolume(currentVolume) } catch (_: Exception) {}
+                                }
                             }
                         }
                     }
@@ -137,7 +176,10 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
     }
 
     private fun abandonAudioFocus() {
-        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: run {
+            audioFocusRequest = null
+            return
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 (audioFocusRequest as? AudioFocusRequest)?.let {
@@ -157,7 +199,7 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
         audioQueue.clear()
         playbackThread = Thread({
             Log.i(TAG, "Audio playback worker thread started")
-            while (isPlaying.get()) {
+            while (isPlaying.get() && !isMuted) {
                 try {
                     val chunk = audioQueue.poll(50, TimeUnit.MILLISECONDS) ?: continue
                     val track = audioTrack ?: break
@@ -165,7 +207,7 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
                     if (!isMuted && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                         var offset = 0
                         var remaining = chunk.size
-                        while (remaining > 0 && isPlaying.get()) {
+                        while (remaining > 0 && isPlaying.get() && !isMuted) {
                             val written = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                 track.write(chunk, offset, remaining, AudioTrack.WRITE_BLOCKING)
                             } else {
@@ -195,7 +237,7 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
     }
 
     fun playAudio(pcmData: ByteArray, offset: Int, length: Int) {
-        if (!isPlaying.get() || isMuted || audioTrack == null || length <= 0) return
+        if (isMuted || !isPlaying.get() || audioTrack == null || length <= 0) return
 
         packetsReceived.incrementAndGet()
 
@@ -211,32 +253,58 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
     }
 
     fun setVolume(volume: Float) {
-        this.currentVolume = volume.coerceIn(0f, 1f)
-        try {
-            if (!isMuted) {
-                audioTrack?.setVolume(currentVolume)
+        synchronized(stateLock) {
+            this.currentVolume = volume.coerceIn(0f, 1f)
+            try {
+                if (!isMuted) {
+                    audioTrack?.setVolume(currentVolume)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error setting volume: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error setting volume: ${e.message}")
+            Unit
         }
     }
 
     fun setMuted(muted: Boolean) {
-        this.isMuted = muted
-        try {
+        synchronized(stateLock) {
+            this.isMuted = muted
             if (muted) {
-                audioTrack?.setVolume(0f)
+                // Stop AudioTrack completely and abandon AudioFocus so Car LCD music stays uninterrupted
+                stopInternal()
+                Log.i(TAG, "[AUDIO:OFF] Mirroring audio muted -> released AudioTrack & abandoned AudioFocus")
             } else {
-                audioTrack?.setVolume(currentVolume)
+                // Clear any stale buffered packets before playback resumes on next audio packet
+                audioQueue.clear()
+                try {
+                    audioTrack?.setVolume(currentVolume)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error setting volume while unmuting: ${e.message}")
+                }
+                Log.i(TAG, "[AUDIO:ON] Mirroring audio enabled (volume=$currentVolume)")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error toggling mute: ${e.message}")
+            Unit
         }
     }
 
     fun stop() {
+        synchronized(stateLock) {
+            stopInternal()
+        }
+    }
+
+    private fun stopInternal() {
         isPlaying.set(false)
         playbackThread?.interrupt()
+
+        // Pause/flush/stop before join so WRITE_BLOCKING unblocks immediately without stalling
+        val track = audioTrack
+        try {
+            track?.pause()
+            track?.flush()
+            track?.stop()
+        } catch (_: Exception) {}
+
         try {
             playbackThread?.join(300)
         } catch (_: Exception) {}
@@ -244,10 +312,7 @@ class LowLatencyAudioTrack(private val context: Context? = null) {
         audioQueue.clear()
 
         try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
-            audioTrack?.release()
+            track?.release()
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing AudioTrack: ${e.message}")
         } finally {

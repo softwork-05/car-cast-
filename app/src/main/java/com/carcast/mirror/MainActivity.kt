@@ -115,6 +115,7 @@ class MainActivity : ComponentActivity() {
 
                 val savedName = remember { prefs.getString("broadcast_name", "My Car LCD") ?: "My Car LCD" }
                 LaunchedEffect(Unit) {
+                    viewModel.initFromPrefs(this@MainActivity)
                     viewModel.initBroadcastName(savedName)
                 }
 
@@ -154,7 +155,7 @@ class MainActivity : ComponentActivity() {
                                 client = client,
                                 config = config,
                                 onUpdateConfig = { newConfig ->
-                                    viewModel.updateConfig(newConfig, carCastService)
+                                    viewModel.updateConfig(newConfig, carCastService, this@MainActivity)
                                 },
                                 onDisconnect = {
                                     viewModel.disconnectStream(carCastService)
@@ -166,6 +167,9 @@ class MainActivity : ComponentActivity() {
                                 status = currentStatus,
                                 networkInfo = netInfo,
                                 displayConfig = config,
+                                onToggleMirroringAudio = {
+                                    viewModel.toggleMirroringAudio(carCastService, this@MainActivity)
+                                },
                                 onOpenSettings = {
                                     viewModel.isSettingsDialogOpen.value = true
                                 },
@@ -190,7 +194,7 @@ class MainActivity : ComponentActivity() {
                     SettingsDialog(
                         config = config,
                         onSaveConfig = { updated ->
-                            viewModel.updateConfig(updated, carCastService)
+                            viewModel.updateConfig(updated, carCastService, this@MainActivity)
                         },
                         onCheckUpdate = {
                             viewModel.isSettingsDialogOpen.value = false
