@@ -196,6 +196,9 @@ function startServer(callback) {
     });
 
     senderWss.on('connection', (ws, req) => {
+        if (req && req.socket && typeof req.socket.setNoDelay === 'function') {
+            req.socket.setNoDelay(true);
+        }
         const remoteIp = req.socket.remoteAddress;
         console.log(`[STREAM:SENDER] Android Phone connected from ${remoteIp}`);
         activeSenderSocket = ws;
@@ -230,6 +233,13 @@ function startServer(callback) {
                 try {
                     const text = data.toString();
                     const json = JSON.parse(text);
+                    if (json.type === 'ping') {
+                        ws.send(JSON.stringify({ type: 'pong', ts: json.ts }));
+                        return;
+                    }
+                    if (json.type === 'perf_stats') {
+                        return;
+                    }
                     if (json.type === 'meta') {
                         latestMetadata = json;
                         console.log(`[STREAM:META] Format: ${json.width}x${json.height} (profile: ${json.profile || 'auto'})`);

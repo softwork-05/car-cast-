@@ -32,6 +32,7 @@ import androidx.core.app.NotificationCompat
 import com.carcast.mirror.CarCastApplication
 import com.carcast.mirror.MainActivity
 import com.carcast.mirror.engine.androidcast.AndroidCastServer
+import com.carcast.mirror.engine.androidcast.CastProtocol
 import com.carcast.mirror.model.AudioOutputRoute
 import com.carcast.mirror.model.QualityProfile
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +42,10 @@ import org.json.JSONObject
 import org.java_websocket.client.WebSocketClient
 import org.java_websocket.handshake.ServerHandshake
 import java.net.URI
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 enum class SenderStatus {
@@ -62,10 +66,16 @@ data class SenderState(
     val resolution: String = "",
     val qualityProfileName: String = "Auto Quality",
     val fps: Int = 0,
+    val captureFps: Int = 0,
     val bitrateKbps: Long = 0L,
+    val encodeTimeMs: Float = 0f,
+    val networkRttMs: Float = 0f,
+    val senderQueueSize: Int = 0,
     val framesSent: Long = 0L,
     val droppedFrames: Long = 0L,
     val bytesSent: Long = 0L,
+    val encoderName: String = "",
+    val decoderName: String = "",
     val reverseTouchActive: Boolean = false,
     val audioCaptureActive: Boolean = false,
     val receiverAudioPaused: Boolean = false,
@@ -116,6 +126,30 @@ class ScreenCaptureService : Service() {
     // Quality Profile & Adaptive scaling
     private var activeProfile: QualityProfile = QualityProfile.AUTO
     private var autoDowngraded = false
+    private var currentTargetBitrate = 7_500_000
+    private var activeTargetFps = 30
+    private var activeEncoderName = "Hardware AVC"
+    private var receiverCaps = CastProtocol.ReceiverCapabilities()
+
+    // Decoupled async send queue & H.264 dependency tracking
+    private data class QueuedVideoFrame(
+        val data: ByteArray,
+        val isKey: Boolean,
+        val isConfig: Boolean,
+        val capturedAtMs: Long
+    )
+
+    private val videoSendQueue = ArrayBlockingQueue<QueuedVideoFrame>(8)
+    private val senderSessionId = AtomicLong(0L)
+    @Volatile
+    private var dropUntilNextKey = false
+    private val lastKeyframeRequestMs = AtomicLong(0L)
+    private val totalDroppedFrames = AtomicLong(0L)
+    private val capturedFramesTotal = AtomicLong(0L)
+    @Volatile
+    private var avgEncodeTimeMs = 0f
+    @Volatile
+    private var networkRttMs = 0f
 
     // Display & Orientation tracking
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -251,6 +285,19 @@ class ScreenCaptureService : Service() {
 
                 override fun onMessage(message: String?) {
                     if (message == null) return
+                    val pongTs = CastProtocol.parsePongTs(message)
+                    if (pongTs != null) {
+                        val sampleRtt = (System.currentTimeMillis() - pongTs).toFloat().coerceIn(0f, 5000f)
+                        networkRttMs = if (networkRttMs <= 0f) sampleRtt else (networkRttMs * 0.7f + sampleRtt * 0.3f)
+                        return
+                    }
+                    val caps = CastProtocol.parseCapabilities(message)
+                    if (caps != null) {
+                        receiverCaps = caps
+                        _senderState.value = _senderState.value.copy(decoderName = caps.decoderName)
+                        Log.i(TAG, "[CAPS] Receiver caps: max=${caps.maxWidth}x${caps.maxHeight}@${caps.maxFps}, dec=${caps.decoderName}, lowLat=${caps.supportsLowLatency}")
+                        return
+                    }
                     if (message.contains("request_keyframe")) {
                         requestKeyframeFromCodec()
                     } else if (message.contains("audio_control")) {
@@ -283,6 +330,7 @@ class ScreenCaptureService : Service() {
                     stopStreaming()
                 }
             }.apply {
+                isTcpNoDelay = true
                 connectionLostTimeout = 10
                 connect()
             }
@@ -517,90 +565,150 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun requestKeyframeFromCodecThrottled() {
+        val now = System.currentTimeMillis()
+        val prev = lastKeyframeRequestMs.get()
+        if (now - prev >= 350L && lastKeyframeRequestMs.compareAndSet(prev, now)) {
+            requestKeyframeFromCodec()
+        }
+    }
+
+    private fun adjustEncoderBitrate(newBitrate: Int) {
+        val clamped = newBitrate.coerceIn(2_000_000, 10_000_000)
+        if (clamped == currentTargetBitrate) return
+        try {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+            }
+            mediaCodec?.setParameters(params)
+            currentTargetBitrate = clamped
+            Log.i(TAG, "[AUTO:BITRATE] Adjusted encoder bitrate -> ${clamped / 1000} kbps")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to adjust live encoder bitrate: ${e.message}")
+        }
+    }
+
     private fun selectEffectiveBaseDim(requestedProfile: QualityProfile, screenW: Int, screenH: Int): Pair<Int, Int> {
         val minScreenDim = minOf(screenW, screenH)
+        val capFps = receiverCaps.maxFps.coerceIn(30, 60)
+        val capShort = minOf(receiverCaps.maxWidth, receiverCaps.maxHeight).let {
+            if (it >= 1080) 1080 else 720
+        }
         return when (requestedProfile) {
             QualityProfile.HD -> Pair(720, 30)
-            QualityProfile.FULL_HD -> Pair(1080, 30)
-            QualityProfile.SMOOTH -> Pair(720, 60)
+            QualityProfile.FULL_HD -> Pair(minOf(1080, capShort), 30)
+            QualityProfile.SMOOTH -> {
+                val smoothFps = if (capFps >= 60 && isHardwareHighFpsSupported(720, 1280, 60)) 60 else 30
+                Pair(720, smoothFps)
+            }
             QualityProfile.AUTO -> {
-                if (autoDowngraded) {
-                    Pair(720, 30)
-                } else if (minScreenDim >= 720) {
-                    Pair(1080, 30)
-                } else {
-                    Pair(720, 30)
-                }
+                val targetBase = if (autoDowngraded || minScreenDim < 720) 720 else minOf(1080, capShort)
+                // Always start at rock-solid 30 FPS for lowest latency and thermal headroom
+                Pair(targetBase, 30)
             }
         }
     }
 
-    private fun isEncoderSizeSupported(targetBase: Int): Boolean {
+    private fun findHardwareAvcEncoderInfo(): MediaCodecInfo? {
         return try {
-            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, targetBase, 1920)
-            codecList.findEncoderForFormat(format) != null
-        } catch (e: Exception) {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            infos.firstOrNull { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
+                    !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                    !info.name.startsWith("OMX.google.", ignoreCase = true)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isHardwareHighFpsSupported(w: Int, h: Int, fps: Int): Boolean {
+        return try {
+            val info = findHardwareAvcEncoderInfo() ?: return false
+            val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            caps.videoCapabilities?.areSizeAndRateSupported(w, h, fps.toDouble()) ?: false
+        } catch (_: Exception) {
             false
         }
     }
 
     private fun calculateEncodingDimensions(screenW: Int, screenH: Int, baseDim: Int): Pair<Int, Int> {
-        val maxLongDim = if (baseDim >= 1080) 1920 else 1280
-        val maxShortDim = baseDim
-
-        val isPortrait = screenW <= screenH
-        val longScreen = if (isPortrait) screenH else screenW
-        val shortScreen = if (isPortrait) screenW else screenH
-
-        val scale = minOf(
-            maxLongDim.toDouble() / longScreen,
-            maxShortDim.toDouble() / shortScreen,
-            1.0
-        )
-
-        val scaledW = (screenW * scale).roundToInt()
-        val scaledH = (screenH * scale).roundToInt()
-
-        // Align to 16-pixel macroblock boundaries required by hardware AVC encoders
-        val encWidth = ((scaledW + 15) / 16) * 16
-        val encHeight = ((scaledH + 15) / 16) * 16
-
-        return Pair(encWidth, encHeight)
+        val maxLongCap = maxOf(receiverCaps.maxWidth, receiverCaps.maxHeight).coerceAtLeast(1280)
+        val desiredMaxLong = minOf(if (baseDim >= 1080) 1920 else 1280, maxLongCap)
+        return CastProtocol.calculateEncodingDimensions(screenW, screenH, baseDim, desiredMaxLong)
     }
 
     private fun createAndConfigureEncoder(encWidth: Int, encHeight: Int, targetFps: Int, targetBitrate: Int): Pair<MediaCodec, android.view.Surface> {
         val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-        val codec = MediaCodec.createEncoderByType(mime)
+        val hwInfo = findHardwareAvcEncoderInfo()
+        val codec = if (hwInfo != null) {
+            MediaCodec.createByCodecName(hwInfo.name)
+        } else {
+            MediaCodec.createEncoderByType(mime)
+        }
+        activeEncoderName = try { codec.name } catch (_: Exception) { "Hardware AVC" }
+
+        val caps = try { codec.codecInfo.getCapabilitiesForType(mime) } catch (_: Exception) { null }
+        val supportsHigh = caps?.profileLevels?.any { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh } == true
+        val supportsMain = caps?.profileLevels?.any { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileMain } == true
+        val supportsVbr = try {
+            caps?.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) == true
+        } catch (_: Exception) { false }
+        val supportsLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && try {
+            caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+        } catch (_: Exception) { false }
+
+        fun baseFormat(bitrate: Int, fps: Int, iInterval: Int) = MediaFormat.createVideoFormat(mime, encWidth, encHeight).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iInterval)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+        }
 
         val configs = listOf(
-            // Tier 1: User requested profile & bitrate with repeat frame
+            // Tier 1: Hardware tuned low-latency High/Main Profile, zero B-frames, VBR sharpness
             {
-                MediaFormat.createVideoFormat(mime, encWidth, encHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                baseFormat(targetBitrate, targetFps, 1).apply {
+                    if (supportsHigh) {
+                        setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+                    } else if (supportsMain) {
+                        setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileMain)
+                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+                    }
+                    if (supportsVbr) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+                    }
+                    if (supportsLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                 }
             },
-            // Tier 2: 30 FPS, 3.5 Mbps standard baseline without KEY_LOW_LATENCY (Samsung/MTK compatibility)
+            // Tier 2: Preserve target resolution/bitrate/FPS without profile/operating-rate extras (zero B-frames)
             {
-                MediaFormat.createVideoFormat(mime, encWidth, encHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, 3_500_000)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                baseFormat(targetBitrate, targetFps, 1).apply {
+                    if (supportsVbr) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
                 }
             },
-            // Tier 3: 30 FPS, 2.5 Mbps safe baseline fallback
+            // Tier 3: Safe baseline fallback keeping readable bitrate
             {
                 MediaFormat.createVideoFormat(mime, encWidth, encHeight).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+                    setInteger(MediaFormat.KEY_BIT_RATE, minOf(targetBitrate, 3_500_000))
                     setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 }
@@ -614,7 +722,7 @@ class ScreenCaptureService : Service() {
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 val inputSurface = codec.createInputSurface()
                 codec.start()
-                Log.i(TAG, "Hardware encoder successfully started using Tier ${idx + 1} profile (${encWidth}x${encHeight} @ $targetFps FPS, ${targetBitrate / 1000} kbps)")
+                Log.i(TAG, "Hardware encoder $activeEncoderName started using Tier ${idx + 1} (${encWidth}x${encHeight} @ $targetFps FPS, ${targetBitrate / 1000} kbps, high=$supportsHigh, zeroB=true, lowLat=$supportsLowLatency)")
                 return Pair(codec, inputSurface)
             } catch (e: Exception) {
                 Log.w(TAG, "Encoder config Tier ${idx + 1} failed: ${e.message}, trying fallback...", e)
@@ -646,8 +754,12 @@ class ScreenCaptureService : Service() {
             QualityProfile.FULL_HD -> 8_500_000
             QualityProfile.HD -> 4_500_000
             QualityProfile.SMOOTH -> 6_000_000
-            QualityProfile.AUTO -> if (baseDim >= 1080 && !autoDowngraded) 8_000_000 else 4_500_000
+            QualityProfile.AUTO -> if (baseDim >= 1080 && !autoDowngraded) 7_500_000 else 4_500_000
         }
+        currentTargetBitrate = targetBitrate
+        activeTargetFps = targetFps
+        videoSendQueue.clear()
+        dropUntilNextKey = false
 
         val (encWidth, encHeight) = calculateEncodingDimensions(currentScreenW, currentScreenH, baseDim)
         currentEncWidth = encWidth
@@ -678,12 +790,14 @@ class ScreenCaptureService : Service() {
                 status = SenderStatus.ENCODING,
                 encoderActive = true,
                 resolution = resStr,
+                encoderName = activeEncoderName,
+                decoderName = receiverCaps.decoderName,
                 qualityProfileName = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName,
                 reverseTouchActive = CarCastAccessibilityService.isRunning
             )
 
             // Send metadata packet to receiver
-            val metaJson = """{"type":"meta","width":$encWidth,"height":$encHeight,"fps":$targetFps}"""
+            val metaJson = CastProtocol.buildMetaJson(encWidth, encHeight, targetFps, activeEncoderName, targetBitrate / 1000L)
             try {
                 wsClient?.send(metaJson)
                 Log.i(TAG, "Sent stream metadata to Car LCD: $metaJson")
@@ -693,7 +807,7 @@ class ScreenCaptureService : Service() {
 
             startEncoderDrainLoop()
             requestKeyframeFromCodec()
-            Log.i(TAG, "Hardware Screen Capture encoder active ($resStr @ $targetFps FPS)")
+            Log.i(TAG, "Hardware Screen Capture encoder active ($resStr @ $targetFps FPS, enc=$activeEncoderName)")
         } catch (e: Exception) {
             val err = e.message ?: e.javaClass.simpleName
             Log.e(TAG, "Failed to start MediaCodec encoder: $err\n${e.stackTraceToString()}", e)
@@ -745,7 +859,7 @@ class ScreenCaptureService : Service() {
             QualityProfile.FULL_HD -> 8_500_000
             QualityProfile.HD -> 4_500_000
             QualityProfile.SMOOTH -> 6_000_000
-            QualityProfile.AUTO -> if (baseDim >= 1080 && !autoDowngraded) 8_000_000 else 4_500_000
+            QualityProfile.AUTO -> if (baseDim >= 1080 && !autoDowngraded) 7_500_000 else 4_500_000
         }
         val (newEncW, newEncH) = calculateEncodingDimensions(newScreenW, newScreenH, baseDim)
 
@@ -765,6 +879,9 @@ class ScreenCaptureService : Service() {
         targetBitrate: Int
     ) {
         if (isReconfiguring.getAndSet(true)) return
+        senderSessionId.incrementAndGet()
+        videoSendQueue.clear()
+        dropUntilNextKey = false
 
         Log.i(TAG, "[RECONFIGURE] Reconfiguring encoder for ${newEncW}x${newEncH} @ $targetFps FPS...")
         try {
@@ -778,6 +895,8 @@ class ScreenCaptureService : Service() {
             mediaCodec = null
 
             // 2. Configure and start new codec
+            currentTargetBitrate = targetBitrate
+            activeTargetFps = targetFps
             val (newCodec, newInputSurface) = createAndConfigureEncoder(newEncW, newEncH, targetFps, targetBitrate)
             mediaCodec = newCodec
 
@@ -826,12 +945,13 @@ class ScreenCaptureService : Service() {
             val resStr = "${newEncW}x${newEncH}"
             _senderState.value = _senderState.value.copy(
                 resolution = resStr,
+                encoderName = activeEncoderName,
                 qualityProfileName = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName,
                 reverseTouchActive = CarCastAccessibilityService.isRunning
             )
 
             // 5. Send updated metadata to Car LCD
-            val metaJson = """{"type":"meta","width":$newEncW,"height":$newEncH,"fps":$targetFps}"""
+            val metaJson = CastProtocol.buildMetaJson(newEncW, newEncH, targetFps, activeEncoderName, targetBitrate / 1000L)
             try {
                 wsClient?.send(metaJson)
                 Log.i(TAG, "[RECONFIGURE] Transmitted updated metadata to Car LCD: $metaJson")
@@ -851,26 +971,53 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startEncoderDrainLoop() {
+        val mySessionId = senderSessionId.incrementAndGet()
+        videoSendQueue.clear()
+        dropUntilNextKey = false
+
         Thread({
             val codec = mediaCodec ?: return@Thread
             val bufferInfo = MediaCodec.BufferInfo()
-            var framesCount = _senderState.value.framesSent
-            var bytesCount = _senderState.value.bytesSent
-            var droppedCount = _senderState.value.droppedFrames
-            var lastStateUpdate = System.currentTimeMillis()
-            var lastFramesCount = framesCount
-            var lastBytesCount = bytesCount
-            var lastDroppedCount = droppedCount
+            var lastKeyDropDrainMs = 0L
 
-            while (isRunning.get() && !isReconfiguring.get()) {
+            while (isRunning.get() && !isReconfiguring.get() && senderSessionId.get() == mySessionId) {
+                val dequeStartNs = System.nanoTime()
                 val outputIndex = try {
                     codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     break
+                }
+
+                if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    try {
+                        val fmt = codec.outputFormat
+                        val fmtW = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else currentEncWidth
+                        val fmtH = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else currentEncHeight
+                        val cropLeft = if (fmt.containsKey("crop-left")) fmt.getInteger("crop-left") else 0
+                        val cropRight = if (fmt.containsKey("crop-right")) fmt.getInteger("crop-right") else (fmtW - 1)
+                        val cropTop = if (fmt.containsKey("crop-top")) fmt.getInteger("crop-top") else 0
+                        val cropBottom = if (fmt.containsKey("crop-bottom")) fmt.getInteger("crop-bottom") else (fmtH - 1)
+                        val realW = (cropRight - cropLeft + 1).coerceAtLeast(16)
+                        val realH = (cropBottom - cropTop + 1).coerceAtLeast(16)
+                        if (realW != currentEncWidth || realH != currentEncHeight) {
+                            currentEncWidth = realW
+                            currentEncHeight = realH
+                            val realRes = "${realW}x${realH}"
+                            _senderState.value = _senderState.value.copy(resolution = realRes)
+                            wsClient?.takeIf { it.isOpen }?.send(
+                                CastProtocol.buildMetaJson(realW, realH, activeTargetFps, activeEncoderName, currentTargetBitrate / 1000L)
+                            )
+                            Log.i(TAG, "[FORMAT] Actual hardware output size: $realRes")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed inspecting output format: ${e.message}")
+                    }
+                    continue
                 }
 
                 if (outputIndex >= 0) {
                     val outputBuffer = codec.getOutputBuffer(outputIndex)
+                    val nowMs = System.currentTimeMillis()
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         outputBuffer.position(bufferInfo.offset)
                         outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
@@ -884,71 +1031,222 @@ class ScreenCaptureService : Service() {
                         if (isConfig) {
                             cachedSpsPps = chunk.clone()
                             Log.d(TAG, "Cached SPS/PPS config bytes (${chunk.size} bytes)")
+                        } else {
+                            capturedFramesTotal.incrementAndGet()
+                            val encDeltaUs = (System.nanoTime() / 1000L) - bufferInfo.presentationTimeUs
+                            val sampleMs = if (encDeltaUs in 200L..250_000L) {
+                                encDeltaUs / 1000f
+                            } else {
+                                ((System.nanoTime() - dequeStartNs) / 1_000_000f).coerceIn(0.2f, 50f)
+                            }
+                            avgEncodeTimeMs = if (avgEncodeTimeMs <= 0f) sampleMs else (avgEncodeTimeMs * 0.85f + sampleMs * 0.15f)
                         }
 
-                        val ws = wsClient
-                        if (ws != null && ws.isOpen) {
-                            // Low-latency queue management:
-                            // If WebSocket has buffered data backing up, drop non-keyframe to prevent latency accumulation!
-                            val isCongested = ws.hasBufferedData()
-                            if (isCongested && !isKey && !isConfig) {
-                                droppedCount++
-                            } else {
-                                val payloadToSend = if (isKey && cachedSpsPps != null && !isConfigData(chunk, 0, chunk.size)) {
-                                    val combined = ByteArray(cachedSpsPps!!.size + chunk.size)
-                                    System.arraycopy(cachedSpsPps!!, 0, combined, 0, cachedSpsPps!!.size)
-                                    System.arraycopy(chunk, 0, combined, cachedSpsPps!!.size, chunk.size)
-                                    combined
-                                } else {
-                                    chunk
-                                }
+                        val payload = if (isKey && cachedSpsPps != null && !isConfigData(chunk, 0, chunk.size)) {
+                            val combined = ByteArray(cachedSpsPps!!.size + chunk.size)
+                            System.arraycopy(cachedSpsPps!!, 0, combined, 0, cachedSpsPps!!.size)
+                            System.arraycopy(chunk, 0, combined, cachedSpsPps!!.size, chunk.size)
+                            combined
+                        } else {
+                            chunk
+                        }
 
-                                ws.send(payloadToSend)
-                                framesCount++
-                                bytesCount += payloadToSend.size
+                        if (isConfig) {
+                            while (!videoSendQueue.offer(QueuedVideoFrame(payload, false, true, nowMs))) {
+                                val evicted = videoSendQueue.poll() ?: break
+                                if (!evicted.isConfig) totalDroppedFrames.incrementAndGet()
                             }
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastStateUpdate >= 1000) {
-                                val elapsedSec = (now - lastStateUpdate) / 1000f
-                                val currentFps = ((framesCount - lastFramesCount) / elapsedSec).roundToInt().coerceAtLeast(0)
-                                val currentBitrate = (((bytesCount - lastBytesCount) * 8) / (elapsedSec * 1000)).toLong().coerceAtLeast(0)
-                                lastFramesCount = framesCount
-                                lastBytesCount = bytesCount
-                                lastStateUpdate = now
-
-                                // Auto Quality fallback trigger
-                                val recentDrops = droppedCount - lastDroppedCount
-                                lastDroppedCount = droppedCount
-                                if (activeProfile == QualityProfile.AUTO && !autoDowngraded && recentDrops > 20 && currentEncWidth > 720) {
-                                    Log.w(TAG, "[AUTO:QUALITY] Heavy queue congestion ($recentDrops dropped frames). Stepping down to 720p HD...")
-                                    autoDowngraded = true
-                                    Handler(Looper.getMainLooper()).post {
-                                        checkAndHandleDisplayOrientationChange(force = true)
-                                    }
+                        } else if (isKey) {
+                            // An IDR keyframe starts a brand-new reference chain; evict stale P-frames if backed up
+                            val ws = wsClient
+                            if (videoSendQueue.size >= 2 || (ws != null && ws.hasBufferedData() && nowMs - lastKeyDropDrainMs > 250L)) {
+                                val preservedConfigs = ArrayList<QueuedVideoFrame>()
+                                val drained = ArrayList<QueuedVideoFrame>(8)
+                                videoSendQueue.drainTo(drained)
+                                for (item in drained) {
+                                    if (item.isConfig) preservedConfigs.add(item) else totalDroppedFrames.incrementAndGet()
                                 }
-
-                                _senderState.value = _senderState.value.copy(
-                                    status = SenderStatus.STREAMING,
-                                    framesSent = framesCount,
-                                    bytesSent = bytesCount,
-                                    droppedFrames = droppedCount,
-                                    fps = currentFps,
-                                    bitrateKbps = currentBitrate,
-                                    qualityProfileName = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName,
-                                    reverseTouchActive = CarCastAccessibilityService.isRunning,
-                                    audioCaptureActive = isAudioActive.get() && receiverAudioEnabled,
-                                    receiverAudioPaused = !receiverAudioEnabled
-                                )
+                                preservedConfigs.forEach { videoSendQueue.offer(it) }
+                                lastKeyDropDrainMs = nowMs
+                            }
+                            dropUntilNextKey = false
+                            if (!videoSendQueue.offer(QueuedVideoFrame(payload, true, false, nowMs))) {
+                                videoSendQueue.poll()
+                                videoSendQueue.offer(QueuedVideoFrame(payload, true, false, nowMs))
+                            }
+                        } else {
+                            // P-frame: never break the reference chain by dropping a lone P-frame and letting later P-frames through
+                            if (dropUntilNextKey) {
+                                totalDroppedFrames.incrementAndGet()
+                            } else if (!videoSendQueue.offer(QueuedVideoFrame(payload, false, false, nowMs))) {
+                                dropUntilNextKey = true
+                                totalDroppedFrames.incrementAndGet()
+                                requestKeyframeFromCodecThrottled()
                             }
                         }
                     }
                     try {
                         codec.releaseOutputBuffer(outputIndex, false)
-                    } catch (ignored: Exception) {}
+                    } catch (_: Exception) {}
                 }
             }
         }, "CarCast_EncoderDrain").start()
+
+        Thread({
+            var framesCount = _senderState.value.framesSent
+            var bytesCount = _senderState.value.bytesSent
+            var lastFramesCount = framesCount
+            var lastCapturedCount = capturedFramesTotal.get()
+            var lastBytesCount = bytesCount
+            var lastDroppedCount = totalDroppedFrames.get()
+            var lastStateUpdate = System.currentTimeMillis()
+            var lastPingMs = 0L
+            var cleanSecondsStreak = 0
+            var severeCongestionStreak = 0
+            var latestCapturedFps = 0
+            var latestSentFps = 0
+            var latestBitrateKbps = 0L
+
+            while (isRunning.get() && !isReconfiguring.get() && senderSessionId.get() == mySessionId) {
+                val frame = try {
+                    videoSendQueue.poll(50, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+
+                val ws = wsClient
+                if (frame != null && ws != null && ws.isOpen) {
+                    val now = System.currentTimeMillis()
+                    if (frame.isConfig || frame.isKey) {
+                        if (frame.isKey) dropUntilNextKey = false
+                        try {
+                            ws.send(frame.data)
+                            if (!frame.isConfig) {
+                                framesCount++
+                                bytesCount += frame.data.size
+                            }
+                        } catch (_: Exception) {}
+                    } else {
+                        val ageMs = now - frame.capturedAtMs
+                        val congested = (videoSendQueue.size >= 5 && ws.hasBufferedData()) || ageMs > 220L
+                        if (dropUntilNextKey || congested) {
+                            dropUntilNextKey = true
+                            totalDroppedFrames.incrementAndGet()
+                            requestKeyframeFromCodecThrottled()
+                        } else {
+                            try {
+                                ws.send(frame.data)
+                                framesCount++
+                                bytesCount += frame.data.size
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+
+                val now = System.currentTimeMillis()
+                if (ws != null && ws.isOpen && now - lastPingMs >= 500L) {
+                    lastPingMs = now
+                    try {
+                        ws.send(CastProtocol.buildPingJson(now))
+                        ws.send(
+                            CastProtocol.buildPerfStatsJson(
+                                CastProtocol.SenderPerfStats(
+                                    captureFps = latestCapturedFps,
+                                    encodedFps = latestSentFps,
+                                    encWidth = currentEncWidth,
+                                    encHeight = currentEncHeight,
+                                    bitrateKbps = latestBitrateKbps,
+                                    encodeTimeMs = avgEncodeTimeMs,
+                                    networkRttMs = networkRttMs,
+                                    senderQueueSize = videoSendQueue.size,
+                                    droppedFrames = totalDroppedFrames.get(),
+                                    encoderName = activeEncoderName,
+                                    profileLabel = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName
+                                )
+                            )
+                        )
+                    } catch (_: Exception) {}
+                }
+
+                if (now - lastStateUpdate >= 1000L) {
+                    val elapsedSec = ((now - lastStateUpdate) / 1000f).coerceAtLeast(0.1f)
+                    val curCaptured = capturedFramesTotal.get()
+                    val curDropped = totalDroppedFrames.get()
+                    latestSentFps = ((framesCount - lastFramesCount) / elapsedSec).roundToInt().coerceAtLeast(0)
+                    latestCapturedFps = ((curCaptured - lastCapturedCount) / elapsedSec).roundToInt().coerceAtLeast(latestSentFps)
+                    latestBitrateKbps = (((bytesCount - lastBytesCount) * 8) / (elapsedSec * 1000f)).toLong().coerceAtLeast(0)
+                    val recentDrops = curDropped - lastDroppedCount
+
+                    lastFramesCount = framesCount
+                    lastCapturedCount = curCaptured
+                    lastBytesCount = bytesCount
+                    lastDroppedCount = curDropped
+                    lastStateUpdate = now
+
+                    // Two-stage adaptive control in AUTO mode: adapt bitrate cleanly first, resolution last (with recovery)
+                    if (activeProfile == QualityProfile.AUTO) {
+                        if (recentDrops > 3L || (networkRttMs > 45f && currentTargetBitrate > 3_500_000)) {
+                            cleanSecondsStreak = 0
+                            val steppedDown = when {
+                                currentTargetBitrate > 6_000_000 -> 5_500_000
+                                currentTargetBitrate > 4_200_000 -> 4_000_000
+                                else -> 3_000_000
+                            }
+                            if (steppedDown < currentTargetBitrate) {
+                                adjustEncoderBitrate(steppedDown)
+                            }
+                            if (currentTargetBitrate <= 3_500_000 && recentDrops > 18L) {
+                                severeCongestionStreak++
+                                if (severeCongestionStreak >= 3 && !autoDowngraded && currentEncWidth > 720) {
+                                    Log.w(TAG, "[AUTO:QUALITY] Sustained severe congestion ($recentDrops drops/s). Stepping down to 720p HD...")
+                                    autoDowngraded = true
+                                    severeCongestionStreak = 0
+                                    Handler(Looper.getMainLooper()).post {
+                                        checkAndHandleDisplayOrientationChange(force = true)
+                                    }
+                                }
+                            } else {
+                                severeCongestionStreak = 0
+                            }
+                        } else if (recentDrops == 0L && networkRttMs < 25f) {
+                            severeCongestionStreak = 0
+                            cleanSecondsStreak++
+                            if (cleanSecondsStreak >= 4 && currentTargetBitrate < 7_500_000 && !autoDowngraded) {
+                                val steppedUp = minOf(7_500_000, currentTargetBitrate + 1_000_000)
+                                adjustEncoderBitrate(steppedUp)
+                                cleanSecondsStreak = 0
+                            } else if (autoDowngraded && cleanSecondsStreak >= 12) {
+                                Log.i(TAG, "[AUTO:QUALITY] Network stabilized. Recovering back to full native resolution...")
+                                autoDowngraded = false
+                                cleanSecondsStreak = 0
+                                Handler(Looper.getMainLooper()).post {
+                                    checkAndHandleDisplayOrientationChange(force = true)
+                                }
+                            }
+                        }
+                    }
+
+                    _senderState.value = _senderState.value.copy(
+                        status = SenderStatus.STREAMING,
+                        framesSent = framesCount,
+                        bytesSent = bytesCount,
+                        droppedFrames = curDropped,
+                        fps = latestSentFps,
+                        captureFps = latestCapturedFps,
+                        bitrateKbps = latestBitrateKbps,
+                        encodeTimeMs = avgEncodeTimeMs,
+                        networkRttMs = networkRttMs,
+                        senderQueueSize = videoSendQueue.size,
+                        encoderName = activeEncoderName,
+                        decoderName = receiverCaps.decoderName,
+                        qualityProfileName = if (autoDowngraded) "Auto (720p Fallback)" else activeProfile.displayName,
+                        reverseTouchActive = CarCastAccessibilityService.isRunning,
+                        audioCaptureActive = isAudioActive.get() && receiverAudioEnabled,
+                        receiverAudioPaused = !receiverAudioEnabled
+                    )
+                }
+            }
+        }, "CarCast_NetSender").start()
     }
 
     private fun isConfigData(data: ByteArray, offset: Int, length: Int): Boolean {
@@ -989,6 +1287,8 @@ class ScreenCaptureService : Service() {
 
     private fun stopStreaming() {
         val wasRunning = isRunning.getAndSet(false)
+        senderSessionId.incrementAndGet()
+        videoSendQueue.clear()
         unregisterDisplayListener()
         stopAudioCapture()
         try { virtualDisplay?.release() } catch (ignored: Exception) {}
@@ -1005,7 +1305,9 @@ class ScreenCaptureService : Service() {
                 status = SenderStatus.IDLE,
                 encoderActive = false,
                 fps = 0,
+                captureFps = 0,
                 bitrateKbps = 0L,
+                senderQueueSize = 0,
                 audioCaptureActive = false
             )
         }

@@ -17,10 +17,10 @@ enum class QualityProfile(
     val defaultBitrate: Int,
     val description: String
 ) {
-    AUTO("Auto Quality", 1080, 30, 8_000_000, "Automatically adapts between 1080p FHD and 720p HD"),
-    HD("HD (720p @ 30 FPS)", 720, 30, 4_500_000, "Standard 720p HD with low latency"),
-    FULL_HD("Full HD (1080p @ 30 FPS)", 1080, 30, 8_500_000, "Crisp 1080p text and razor-sharp video"),
-    SMOOTH("Smooth (720p @ 60 FPS)", 720, 60, 6_000_000, "High 60 FPS frame rate for fast UI motion")
+    AUTO("Auto Quality", 1080, 30, 7_500_000, "Prefers genuine Full HD @ 30 FPS and adapts bitrate to Wi-Fi health"),
+    HD("HD (720p @ 30 FPS)", 720, 30, 4_500_000, "Standard 720p HD with low bandwidth & stable latency"),
+    FULL_HD("Full HD (1080p @ 30 FPS)", 1080, 30, 8_500_000, "Maximum sharpness for small text and UI details"),
+    SMOOTH("Smooth (720p @ 60 FPS)", 720, 60, 6_000_000, "60 FPS fluid motion when hardware and Wi-Fi confirm stability")
 }
 
 enum class AudioOutputRoute(val displayName: String, val description: String) {
@@ -41,6 +41,8 @@ data class DisplayConfig(
     val keepScreenAwake: Boolean = true,
     val isTouchControlEnabled: Boolean = true,
     val showPaymentSidePanels: Boolean = false,
+    val autoHideQrOnInteraction: Boolean = true,
+    val showPerformanceMonitor: Boolean = false,
     val audioOutputRoute: AudioOutputRoute = AudioOutputRoute.CAR_LCD_ONLY,
     val gitHubRepo: String = "softwork-05/car-cast-",
     val broadcastName: String = "My Car LCD"
@@ -52,5 +54,8 @@ data class DisplayConfig(
         const val PREFS_NAME = "carcast_prefs"
         const val KEY_MIRRORING_AUDIO_ENABLED = "receiver_mirroring_audio_enabled"
         const val KEY_RECEIVER_AUDIO_VOLUME = "receiver_audio_volume"
+        const val KEY_SHOW_PAYMENT_SIDE_PANELS = "receiver_show_payment_side_panels"
+        const val KEY_AUTO_HIDE_QR_ON_INTERACTION = "receiver_auto_hide_qr_on_interaction"
+        const val KEY_SHOW_PERFORMANCE_MONITOR = "receiver_show_performance_monitor"
     }
 }

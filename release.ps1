@@ -263,7 +263,7 @@ git add release.ps1
 
 $gitStatus = git status --porcelain
 if ($gitStatus) {
-    $commitMsg = if ($Message -ne "") { $Message } else { "Release ${ReleaseTag}: Android TV Support, Windows PC Receiver, Multi-Platform Discovery & Samsung Smart View Analysis (Build $NewVersionCode)" }
+    $commitMsg = if ($Message -ne "") { $Message } else { "Release ${ReleaseTag}: Zero-Stutter Async Mirroring Pipeline, Crisp Full HD, Portrait Expand Layout & Real-Time Perf Monitor (Build $NewVersionCode)" }
     Write-Host "Creating Git commit: '$commitMsg'..." -ForegroundColor Cyan
     git commit -m "$commitMsg"
 } else {
@@ -312,6 +312,9 @@ SHA-256: $apkHash  CarCastMirror.apk
 ---
 
 ### ✨ Key Features & Improvements
+- ⚡ **Low-Latency Async Mirroring Pipeline & Crisp Small Text**: Replaced blocking MediaCodec/WebSocket synchronous calls with bounded non-blocking send/receive queues (`ArrayBlockingQueue`), enabled `TCP_NODELAY`, prioritized hardware H.264 High/Main VBR encoding with `KEY_MAX_B_FRAMES=0`, and implemented H.264 IDR-safe frame shedding so P-frames never corrupt or smear during fast scrolling. Eliminates permanent 720p degradation with smooth bitrate adaptation (`3.0–8.5 Mbps`) and hysteresis recovery.
+- 🔍 **Maximized Portrait Mirroring & Expand Button**: Tightened NayaPay/Easypaisa side card margins, added a 1-tap **Expand Mirroring** button, added **Auto-Hide QRs on Touch** (6s idle restore), preserved original scannable QR images without video distortion, and fixed live Reverse Touch coordinate remapping across rotations and layout changes.
+- 📊 **Real-Time Performance Monitor HUD & Log Export**: Toggleable overlay displaying actual encoded resolution, Capture/Encoded/Displayed FPS, bitrate (Mbps), encode/decode times, WebSocket ping/pong RTT, estimated E2E latency, queue depths, dropped frames, encoder/decoder names, and 1-tap log export.
 - 🔊 **Receiver Mirroring Audio ON/OFF (Background Music Mode)**: Added a persistent 1-tap speaker toggle to the Receiver top control bar & floating toolbar (defaulting to Audio OFF on first install). When OFF, live mirrored video and Reverse Touch continue smoothly without creating AudioTrack, acquiring `AUDIOFOCUS_GAIN`, muting global LCD volume, or interrupting Spotify/local car music. Includes Sender-side audio-skip signaling and full Android TV D-Pad remote focus support.
 - 🔄 **Resilient In-App Update Engine**: Manual HTTP 301/302/307/308 redirect follower across cloud CDNs (GitHub → Azure Blob Storage), HTTP status pre-checks (404/403/5xx), atomic temporary file streaming, sanitized error reporting (preventing raw SAS URLs from leaking into UI), "Open in Browser" direct fallback, and 1-tap download retry with fresh authentication tokens.
 - 📺 **Android TV & Google TV Full Support**: Native `LEANBACK_LAUNCHER` integration, TV remote D-Pad / OK / Back navigation, automatic TV Receiver mode, high-contrast 10-foot UI, and optional touchscreen hardware requirements.

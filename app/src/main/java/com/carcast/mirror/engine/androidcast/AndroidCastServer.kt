@@ -20,6 +20,10 @@ interface AndroidCastListener {
     fun onClientConnected(client: ConnectedClient)
     fun onStreamStarted(client: ConnectedClient)
     fun onStreamMeta(width: Int, height: Int)
+    fun onStreamMeta(meta: CastProtocol.StreamMeta) {
+        onStreamMeta(meta.width, meta.height)
+    }
+    fun onSenderPerfStats(stats: CastProtocol.SenderPerfStats) {}
     fun onVideoData(data: ByteArray, offset: Int, length: Int, ptsUs: Long)
     fun onAudioData(data: ByteArray, offset: Int, length: Int)
     fun onClientDisconnected()
@@ -53,10 +57,18 @@ class AndroidCastServer(
     private var isRunning = false
     @Volatile
     private var receiverAudioEnabled = false
+    @Volatile
+    private var receiverCapabilitiesJson = CastProtocol.buildCapabilitiesJson(CastProtocol.ReceiverCapabilities())
 
     fun setReceiverAudioEnabled(enabled: Boolean) {
         receiverAudioEnabled = enabled
         wsServer?.setReceiverAudioEnabled(enabled)
+    }
+
+    fun setReceiverCapabilities(caps: CastProtocol.ReceiverCapabilities) {
+        val json = CastProtocol.buildCapabilitiesJson(caps)
+        receiverCapabilitiesJson = json
+        wsServer?.setCapabilitiesJson(json)
     }
 
     fun start() {
@@ -67,10 +79,12 @@ class AndroidCastServer(
         try {
             wsServer = WsInternalServer(InetSocketAddress(port), listener).apply {
                 isReuseAddr = true
+                isTcpNoDelay = true
                 setReceiverAudioEnabled(receiverAudioEnabled)
+                setCapabilitiesJson(receiverCapabilitiesJson)
                 start()
             }
-            Log.i(TAG, "Android WebSocket Cast Receiver started on port $port")
+            Log.i(TAG, "Android WebSocket Cast Receiver started on port $port (TCP_NODELAY=true)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start WebSocket server on port $port", e)
         }
@@ -211,6 +225,15 @@ class AndroidCastServer(
         private var hasStreamStarted = false
         @Volatile
         private var receiverAudioEnabled = false
+        @Volatile
+        private var capabilitiesJson: String = CastProtocol.buildCapabilitiesJson(CastProtocol.ReceiverCapabilities())
+
+        fun setCapabilitiesJson(json: String) {
+            capabilitiesJson = json
+            try {
+                activeConn?.send(json)
+            } catch (_: Exception) {}
+        }
 
         fun setReceiverAudioEnabled(enabled: Boolean) {
             receiverAudioEnabled = enabled
@@ -252,8 +275,11 @@ class AndroidCastServer(
             activeClient?.let {
                 listener.onClientConnected(it)
             }
-            // Inform sender immediately whether receiver Mirroring Audio is ON or OFF
+            // Inform sender immediately whether receiver Mirroring Audio is ON or OFF & receiver decoder caps
             setReceiverAudioEnabled(receiverAudioEnabled)
+            try {
+                conn?.send(capabilitiesJson)
+            } catch (_: Exception) {}
         }
 
         override fun onClose(conn: WebSocket?, code: Int, reason: String?, remote: Boolean) {
@@ -266,17 +292,24 @@ class AndroidCastServer(
 
         override fun onMessage(conn: WebSocket?, message: String?) {
             if (message == null) return
+            val pingTs = CastProtocol.parsePingTs(message)
+            if (pingTs != null) {
+                try {
+                    conn?.send(CastProtocol.buildPongJson(pingTs))
+                } catch (_: Exception) {}
+                return
+            }
+            val perfStats = CastProtocol.parsePerfStats(message)
+            if (perfStats != null) {
+                listener.onSenderPerfStats(perfStats)
+                return
+            }
             Log.d(TAG, "Control message from sender: $message")
             try {
-                if (message.contains("meta")) {
-                    val widthMatch = Regex(""""width"\s*:\s*(\d+)""").find(message)
-                    val heightMatch = Regex(""""height"\s*:\s*(\d+)""").find(message)
-                    val w = widthMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                    val h = heightMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                    if (w > 0 && h > 0) {
-                        Log.i(TAG, "Received stream metadata: ${w}x${h}")
-                        listener.onStreamMeta(w, h)
-                    }
+                val meta = CastProtocol.parseMeta(message)
+                if (meta != null) {
+                    Log.i(TAG, "Received stream metadata: ${meta.width}x${meta.height} @ ${meta.fps} FPS enc=${meta.encoderName}")
+                    listener.onStreamMeta(meta)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to parse control message: ${e.message}")

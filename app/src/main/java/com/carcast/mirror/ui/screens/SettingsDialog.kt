@@ -85,6 +85,8 @@ fun SettingsDialog(
     var selectedAspect by remember { mutableStateOf(config.aspectRatioMode) }
     var selectedQuality by remember { mutableStateOf(config.qualityProfile) }
     var showSidePanels by remember { mutableStateOf(config.showPaymentSidePanels) }
+    var autoHideQr by remember { mutableStateOf(config.autoHideQrOnInteraction) }
+    var showPerfMonitor by remember { mutableStateOf(config.showPerformanceMonitor) }
     var selectedAudioRoute by remember { mutableStateOf(config.audioOutputRoute) }
     var mirroringAudioEnabled by remember { mutableStateOf(!config.isAudioMuted) }
     var audioVol by remember { mutableFloatStateOf(config.audioVolume) }
@@ -339,6 +341,52 @@ fun SettingsDialog(
                     )
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Auto-Hide QRs on Touch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Auto-Hide QRs While Touching Phone", color = TextPrimary, fontSize = 14.sp)
+                        Text(
+                            "Temporarily hides payment side panels for 6 seconds whenever you tap or scroll the mirrored screen.",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = autoHideQr,
+                        onCheckedChange = { autoHideQr = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = ElectricCyan)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Real-Time Performance Monitor Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Real-Time Performance Monitor", color = TextPrimary, fontSize = 14.sp)
+                        Text(
+                            "Overlay FPS, actual encoded resolution, bitrate, encode/decode ms, RTT latency, and frame drops.",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = showPerfMonitor,
+                        onCheckedChange = { showPerfMonitor = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = ElectricCyan)
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // Audio Output Routing
@@ -507,6 +555,8 @@ fun SettingsDialog(
                                     aspectRatioMode = selectedAspect,
                                     qualityProfile = selectedQuality,
                                     showPaymentSidePanels = showSidePanels,
+                                    autoHideQrOnInteraction = autoHideQr,
+                                    showPerformanceMonitor = showPerfMonitor,
                                     audioOutputRoute = selectedAudioRoute,
                                     isAudioMuted = !mirroringAudioEnabled,
                                     audioVolume = audioVol,

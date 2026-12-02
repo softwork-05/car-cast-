@@ -48,10 +48,17 @@ class MainViewModel : ViewModel() {
         // Default OFF on first installation so background music on Car LCD plays uninterrupted
         val audioEnabled = prefs.getBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, false)
         val savedVolume = prefs.getFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, 1.0f).coerceIn(0f, 1f)
+        val showSidePanels = prefs.getBoolean(DisplayConfig.KEY_SHOW_PAYMENT_SIDE_PANELS, false)
+        val autoHideQr = prefs.getBoolean(DisplayConfig.KEY_AUTO_HIDE_QR_ON_INTERACTION, true)
+        val showPerfMonitor = prefs.getBoolean(DisplayConfig.KEY_SHOW_PERFORMANCE_MONITOR, false)
+
         _displayConfig.value = _displayConfig.value.copy(
             broadcastName = if (!savedName.isNullOrBlank()) savedName else _displayConfig.value.broadcastName,
             isAudioMuted = !audioEnabled,
-            audioVolume = savedVolume
+            audioVolume = savedVolume,
+            showPaymentSidePanels = showSidePanels,
+            autoHideQrOnInteraction = autoHideQr,
+            showPerformanceMonitor = showPerfMonitor
         )
     }
 
@@ -95,6 +102,9 @@ class MainViewModel : ViewModel() {
                 .edit()
                 .putBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, !config.isAudioMuted)
                 .putFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, config.audioVolume)
+                .putBoolean(DisplayConfig.KEY_SHOW_PAYMENT_SIDE_PANELS, config.showPaymentSidePanels)
+                .putBoolean(DisplayConfig.KEY_AUTO_HIDE_QR_ON_INTERACTION, config.autoHideQrOnInteraction)
+                .putBoolean(DisplayConfig.KEY_SHOW_PERFORMANCE_MONITOR, config.showPerformanceMonitor)
                 .apply()
         }
         service?.updateDisplayConfig(config)

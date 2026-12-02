@@ -2,4 +2,6 @@
 <paths>
     <external-cache-path name="external_cache_apk" path="updates" />
     <cache-path name="cache_apk" path="updates" />
+    <cache-path name="cache_logs" path="logs" />
+    <external-cache-path name="external_cache_logs" path="logs" />
 </paths>

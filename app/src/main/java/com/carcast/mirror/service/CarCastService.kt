@@ -23,6 +23,7 @@ import com.carcast.mirror.engine.airplay.AirPlayStreamListener
 import com.carcast.mirror.engine.discovery.CarCastDiscoveryAdvertiser
 import com.carcast.mirror.engine.androidcast.AndroidCastListener
 import com.carcast.mirror.engine.androidcast.AndroidCastServer
+import com.carcast.mirror.engine.androidcast.CastProtocol
 import com.carcast.mirror.engine.decoder.HardwareVideoDecoder
 import com.carcast.mirror.engine.decoder.LowLatencyAudioTrack
 import com.carcast.mirror.model.AspectRatioMode
@@ -37,6 +38,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class AndroidReceiverDiagnostics(
     val senderConnected: Boolean = false,
@@ -44,6 +50,21 @@ data class AndroidReceiverDiagnostics(
     val framesReceived: Long = 0L,
     val framesRendered: Long = 0L,
     val fps: Int = 0,
+    val captureFps: Int = 0,
+    val encodedFps: Int = 0,
+    val videoBitrateMbps: Float = 0f,
+    val encodeTimeMs: Float = 0f,
+    val decodeTimeMs: Float = 0f,
+    val networkRttMs: Float = 0f,
+    val senderQueueSize: Int = 0,
+    val receiverQueueSize: Int = 0,
+    val droppedFrames: Long = 0L,
+    val senderDroppedFrames: Long = 0L,
+    val receiverDroppedFrames: Long = 0L,
+    val estimatedE2eLatencyMs: Float = 0f,
+    val encoderName: String = "",
+    val decoderName: String = "",
+    val qualityProfileLabel: String = "",
     val decoderInitialized: Boolean = false,
     val renderingStarted: Boolean = false,
     val streamWidth: Int = 1280,
@@ -94,6 +115,9 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
     val androidDiagnostics: StateFlow<AndroidReceiverDiagnostics> = _androidDiagnostics.asStateFlow()
 
     private var lastDiagUpdate = 0L
+    private val framesReceivedCounter = AtomicLong(0L)
+    @Volatile
+    private var latestSenderPerf = CastProtocol.SenderPerfStats()
 
     fun getNetworkState(): StateFlow<NetworkInfoState> = networkManager.networkState
 
@@ -153,17 +177,28 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             val savedName = prefs.getString("broadcast_name", null)
             val audioEnabled = prefs.getBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, false)
             val savedVolume = prefs.getFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, 1.0f).coerceIn(0f, 1f)
+            val showPanels = prefs.getBoolean(DisplayConfig.KEY_SHOW_PAYMENT_SIDE_PANELS, _displayConfig.value.showPaymentSidePanels)
+            val autoHideQr = prefs.getBoolean(DisplayConfig.KEY_AUTO_HIDE_QR_ON_INTERACTION, _displayConfig.value.autoHideQrOnInteraction)
+            val showPerf = prefs.getBoolean(DisplayConfig.KEY_SHOW_PERFORMANCE_MONITOR, _displayConfig.value.showPerformanceMonitor)
 
             _displayConfig.value = _displayConfig.value.copy(
                 broadcastName = if (!savedName.isNullOrBlank()) savedName else _displayConfig.value.broadcastName,
                 isAudioMuted = !audioEnabled,
-                audioVolume = savedVolume
+                audioVolume = savedVolume,
+                showPaymentSidePanels = showPanels,
+                autoHideQrOnInteraction = autoHideQr,
+                showPerformanceMonitor = showPerf
             )
 
             networkManager = NetworkManager(this)
             // Keep AudioTrack & AudioFocus completely uninitialized while Mirroring Audio is OFF (or idle)
             audioTrack.setVolume(savedVolume)
             audioTrack.setMuted(!audioEnabled)
+
+            val receiverCaps = videoDecoder.queryCapabilities()
+            videoDecoder.onRequestKeyframe = {
+                androidCastServer?.requestKeyframe()
+            }
 
             // Wire decoder resolution change listener
             videoDecoder.onResolutionChanged = { w, h ->
@@ -172,9 +207,10 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
                     _streamAspectRatio.value = aspect
                     _androidDiagnostics.value = _androidDiagnostics.value.copy(
                         streamWidth = w,
-                        streamHeight = h
+                        streamHeight = h,
+                        decoderName = videoDecoder.decoderName
                     )
-                    AirPlayDebugLogger.log("[DECODER:FORMAT] Stream format detected: ${w}x${h} (aspect: $aspect)")
+                    AirPlayDebugLogger.log("[DECODER:FORMAT] Stream format detected: ${w}x${h} (aspect: $aspect, dec=${videoDecoder.decoderName})")
                 }
             }
 
@@ -187,9 +223,10 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             try {
                 androidCastServer = AndroidCastServer(this, 8080, this).apply {
                     setReceiverAudioEnabled(!_displayConfig.value.isAudioMuted)
+                    setReceiverCapabilities(receiverCaps)
                     start()
                 }
-                AirPlayDebugLogger.log("[SERVICE:ANDROID] Android Cast Server started on port 8080 (audioEnabled=${!_displayConfig.value.isAudioMuted})")
+                AirPlayDebugLogger.log("[SERVICE:ANDROID] Android Cast Server started on port 8080 (audioEnabled=${!_displayConfig.value.isAudioMuted}, dec=${receiverCaps.decoderName})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start AndroidCastServer on port 8080", e)
                 AirPlayDebugLogger.log("[SERVICE:ERROR] AndroidCastServer start error: ${e.message}")
@@ -265,6 +302,9 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             .edit()
             .putBoolean(DisplayConfig.KEY_MIRRORING_AUDIO_ENABLED, audioEnabled)
             .putFloat(DisplayConfig.KEY_RECEIVER_AUDIO_VOLUME, config.audioVolume.coerceIn(0f, 1f))
+            .putBoolean(DisplayConfig.KEY_SHOW_PAYMENT_SIDE_PANELS, config.showPaymentSidePanels)
+            .putBoolean(DisplayConfig.KEY_AUTO_HIDE_QR_ON_INTERACTION, config.autoHideQrOnInteraction)
+            .putBoolean(DisplayConfig.KEY_SHOW_PERFORMANCE_MONITOR, config.showPerformanceMonitor)
             .apply()
 
         audioTrack.setVolume(config.audioVolume)
@@ -348,12 +388,12 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             updateNotification("Connecting to ${client.deviceName}...")
 
             if (client.deviceType == DeviceType.ANDROID_CAST) {
-                _androidDiagnostics.value = _androidDiagnostics.value.copy(
+                framesReceivedCounter.set(0L)
+                latestSenderPerf = CastProtocol.SenderPerfStats()
+                _androidDiagnostics.value = AndroidReceiverDiagnostics(
                     senderConnected = true,
                     senderIp = client.ipAddress,
-                    framesReceived = 0L,
-                    renderingStarted = false,
-                    lastError = null
+                    decoderName = videoDecoder.decoderName
                 )
                 AirPlayDebugLogger.log("[ANDROID:CONNECT] Sender connected from ${client.ipAddress}")
             }
@@ -369,9 +409,12 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             activeSurface?.let { surface ->
                 if (client.deviceType == DeviceType.ANDROID_CAST) {
                     val diag = _androidDiagnostics.value
-                    videoDecoder.init(surface, diag.streamWidth, diag.streamHeight)
+                    if (!videoDecoder.isReady) {
+                        videoDecoder.init(surface, diag.streamWidth, diag.streamHeight)
+                    }
                     _androidDiagnostics.value = _androidDiagnostics.value.copy(
-                        decoderInitialized = videoDecoder.isReady
+                        decoderInitialized = videoDecoder.isReady,
+                        decoderName = videoDecoder.decoderName
                     )
                     // Notify sender of current receiver audio state; never init AudioTrack while muted
                     androidCastServer?.setReceiverAudioEnabled(!_displayConfig.value.isAudioMuted)
@@ -386,26 +429,39 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
         }
     }
 
-    override fun onStreamMeta(width: Int, height: Int) {
+    override fun onStreamMeta(meta: CastProtocol.StreamMeta) {
         serviceScope.launch {
-            if (width > 0 && height > 0) {
-                val aspect = width.toFloat() / height.toFloat()
+            if (meta.width > 0 && meta.height > 0) {
+                val aspect = meta.width.toFloat() / meta.height.toFloat()
                 _streamAspectRatio.value = aspect
                 _androidDiagnostics.value = _androidDiagnostics.value.copy(
-                    streamWidth = width,
-                    streamHeight = height
+                    streamWidth = meta.width,
+                    streamHeight = meta.height,
+                    encoderName = meta.encoderName.ifBlank { _androidDiagnostics.value.encoderName },
+                    videoBitrateMbps = if (meta.bitrateKbps > 0L) meta.bitrateKbps / 1000f else _androidDiagnostics.value.videoBitrateMbps
                 )
-                AirPlayDebugLogger.log("[ANDROID:META] Sender stream meta: ${width}x${height} (aspect: $aspect)")
+                AirPlayDebugLogger.log("[ANDROID:META] Sender stream meta: ${meta.width}x${meta.height} @ ${meta.fps} FPS (enc=${meta.encoderName})")
 
                 activeSurface?.let { surface ->
-                    videoDecoder.init(surface, width, height)
-                    _androidDiagnostics.value = _androidDiagnostics.value.copy(
-                        decoderInitialized = videoDecoder.isReady
-                    )
-                    androidCastServer?.requestKeyframe()
+                    if (!videoDecoder.isReady || videoDecoder.currentWidth != meta.width || videoDecoder.currentHeight != meta.height) {
+                        videoDecoder.init(surface, meta.width, meta.height)
+                        _androidDiagnostics.value = _androidDiagnostics.value.copy(
+                            decoderInitialized = videoDecoder.isReady,
+                            decoderName = videoDecoder.decoderName
+                        )
+                        androidCastServer?.requestKeyframe()
+                    }
                 }
             }
         }
+    }
+
+    override fun onStreamMeta(width: Int, height: Int) {
+        onStreamMeta(CastProtocol.StreamMeta(width = width, height = height, fps = 30))
+    }
+
+    override fun onSenderPerfStats(stats: CastProtocol.SenderPerfStats) {
+        latestSenderPerf = stats
     }
 
     override fun onVideoDimensions(width: Int, height: Int) {
@@ -416,36 +472,87 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
     }
 
     override fun onVideoFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long) {
-        videoDecoder.decodeFrame(data, offset, length, ptsUs)
+        videoDecoder.enqueueFrame(data, offset, length, ptsUs)
     }
 
     override fun onVideoData(data: ByteArray, offset: Int, length: Int, ptsUs: Long) {
-        videoDecoder.decodeFrame(data, offset, length, ptsUs)
+        videoDecoder.enqueueFrame(data, offset, length, ptsUs)
 
-        val count = _androidDiagnostics.value.framesReceived + 1
-        val isRendering = videoDecoder.framesRendered > 0
+        val count = framesReceivedCounter.incrementAndGet()
         val now = System.currentTimeMillis()
-
-        if (now - lastDiagUpdate >= 250 || count == 1L) {
+        if (now - lastDiagUpdate >= 400L || count == 1L) {
             lastDiagUpdate = now
+            val perf = latestSenderPerf
+            val isRendering = videoDecoder.framesRendered > 0
+            val decQueue = videoDecoder.queueDepth
+            val recDrops = videoDecoder.droppedFrames
+            val sndDrops = perf.droppedFrames
+            val e2eEstimate = perf.encodeTimeMs + (perf.networkRttMs * 0.5f) +
+                videoDecoder.avgDecodeTimeMs + ((perf.senderQueueSize + decQueue) * 12f)
+
             _androidDiagnostics.value = _androidDiagnostics.value.copy(
                 framesReceived = count,
                 framesRendered = videoDecoder.framesRendered,
                 fps = videoDecoder.fps,
+                captureFps = if (perf.captureFps > 0) perf.captureFps else videoDecoder.fps,
+                encodedFps = if (perf.encodedFps > 0) perf.encodedFps else videoDecoder.fps,
+                streamWidth = if (perf.encWidth > 0) perf.encWidth else videoDecoder.currentWidth,
+                streamHeight = if (perf.encHeight > 0) perf.encHeight else videoDecoder.currentHeight,
+                videoBitrateMbps = if (perf.bitrateKbps > 0L) perf.bitrateKbps / 1000f else _androidDiagnostics.value.videoBitrateMbps,
+                encodeTimeMs = perf.encodeTimeMs,
+                decodeTimeMs = videoDecoder.avgDecodeTimeMs,
+                networkRttMs = perf.networkRttMs,
+                senderQueueSize = perf.senderQueueSize,
+                receiverQueueSize = decQueue,
+                droppedFrames = sndDrops + recDrops,
+                senderDroppedFrames = sndDrops,
+                receiverDroppedFrames = recDrops,
+                estimatedE2eLatencyMs = e2eEstimate,
+                encoderName = perf.encoderName.ifBlank { _androidDiagnostics.value.encoderName },
+                decoderName = videoDecoder.decoderName,
+                qualityProfileLabel = perf.profileLabel,
                 decoderInitialized = videoDecoder.isReady,
                 renderingStarted = isRendering,
                 lastError = videoDecoder.lastError
             )
             if (count == 1L) {
-                AirPlayDebugLogger.log("[ANDROID:STREAM] First video frame received (${length} bytes). Rendering started!")
+                AirPlayDebugLogger.log("[ANDROID:STREAM] First video frame received ($length bytes). Async hardware decoder active!")
             }
-        } else {
-            _androidDiagnostics.value = _androidDiagnostics.value.copy(
-                framesReceived = count,
-                framesRendered = videoDecoder.framesRendered,
-                fps = videoDecoder.fps,
-                renderingStarted = isRendering
-            )
+        }
+    }
+
+    fun exportDiagnosticLogs(context: Context): File? {
+        return try {
+            val dir = File(context.cacheDir, "logs").apply { mkdirs() }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val outFile = File(dir, "carcast_diagnostics_$stamp.txt")
+            val diag = _androidDiagnostics.value
+            val cfg = _displayConfig.value
+            val summary = buildString {
+                appendLine("=== CarCastMirror Performance & Diagnostic Report ===")
+                appendLine("Timestamp: ${Date()}")
+                appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+                appendLine("Stream Status: ${if (diag.senderConnected) "CONNECTED (${diag.senderIp})" else "IDLE"}")
+                appendLine("Profile: ${diag.qualityProfileLabel.ifBlank { cfg.qualityProfile.displayName }}")
+                appendLine("Actual Encoded Size: ${diag.streamWidth}x${diag.streamHeight}")
+                appendLine("Capture FPS: ${diag.captureFps} | Encoded FPS: ${diag.encodedFps} | Displayed FPS: ${diag.fps}")
+                appendLine("Bitrate: ${"%.2f".format(diag.videoBitrateMbps)} Mbps")
+                appendLine("Latency Breakdown -> Encode: ${"%.1f".format(diag.encodeTimeMs)} ms | RTT: ${"%.1f".format(diag.networkRttMs)} ms | Decode: ${"%.1f".format(diag.decodeTimeMs)} ms | E2E Est: ${"%.1f".format(diag.estimatedE2eLatencyMs)} ms")
+                appendLine("Queues -> Sender: ${diag.senderQueueSize}/8 | Receiver: ${diag.receiverQueueSize}/10")
+                appendLine("Dropped Frames -> Total: ${diag.droppedFrames} (Sender: ${diag.senderDroppedFrames}, Receiver: ${diag.receiverDroppedFrames})")
+                appendLine("Encoder: ${diag.encoderName.ifBlank { "N/A" }} | Decoder: ${diag.decoderName.ifBlank { "N/A" }}")
+                appendLine("Audio: ${if (cfg.isAudioMuted) "OFF (Preserve LCD Music)" else "ON (${diag.audioPacketsReceived} pkts)"} | Layout QRs: ${if (cfg.showPaymentSidePanels) "Visible" else "Hidden"}")
+                appendLine("Last Error: ${diag.lastError ?: "None"}")
+                appendLine("\n=== Recent Engine & Connection Logs ===")
+                AirPlayDebugLogger.logs.toList().forEach { line ->
+                    appendLine(line)
+                }
+            }
+            outFile.writeText(summary)
+            outFile
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed exporting diagnostic logs: ${e.message}")
+            null
         }
     }
 

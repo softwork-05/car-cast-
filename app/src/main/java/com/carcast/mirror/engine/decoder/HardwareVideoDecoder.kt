@@ -1,12 +1,19 @@
 package com.carcast.mirror.engine.decoder
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import com.carcast.mirror.engine.androidcast.CastProtocol
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class HardwareVideoDecoder {
 
@@ -19,70 +26,157 @@ class HardwareVideoDecoder {
     private var mediaCodec: MediaCodec? = null
     private val isConfigured = AtomicBoolean(false)
     private val isRunning = AtomicBoolean(false)
+    private var attachedSurface: Surface? = null
+    private val sessionSeq = AtomicLong(0L)
 
     var currentWidth = 1280; private set
     var currentHeight = 720; private set
+    var decoderName: String = "Hardware AVC"; private set
 
     var framesDecoded: Long = 0L; private set
     var framesRendered: Long = 0L; private set
+    var droppedFrames: Long = 0L; private set
     var fps: Int = 0; private set
+    var avgDecodeTimeMs: Float = 0f; private set
     var lastError: String? = null; private set
+
+    private data class EncodedPacket(
+        val data: ByteArray,
+        val ptsUs: Long,
+        val arrivalMs: Long,
+        val isConfig: Boolean,
+        val isIdrOrSps: Boolean
+    )
+
+    private val frameQueue = ArrayBlockingQueue<EncodedPacket>(10)
+    private val submitTimeByPts = ConcurrentHashMap<Long, Long>()
+    @Volatile
+    private var dropUntilNextKey = false
+    private val lastKeyframeRequestMs = AtomicLong(0L)
+
+    val queueDepth: Int
+        get() = frameQueue.size
 
     private var lastFpsTimestamp = 0L
     private var framesSinceLastFps = 0
 
     var onResolutionChanged: ((Int, Int) -> Unit)? = null
+    var onRequestKeyframe: (() -> Unit)? = null
     private var cachedSpsPps: ByteArray? = null
 
     val isReady: Boolean
         get() = isRunning.get() && mediaCodec != null
+
+    fun queryCapabilities(): CastProtocol.ReceiverCapabilities {
+        return try {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val hw = infos.firstOrNull { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MIME_TYPE, ignoreCase = true) } &&
+                    !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                    !info.name.startsWith("OMX.google.", ignoreCase = true)
+            }
+            val caps = hw?.getCapabilitiesForType(MIME_TYPE)
+            val vc = caps?.videoCapabilities
+            val maxW = vc?.supportedWidths?.upper?.coerceIn(720, 3840) ?: 1920
+            val maxH = vc?.supportedHeights?.upper?.coerceIn(720, 2160) ?: 1088
+            val maxFps = if (vc?.areSizeAndRateSupported(1280, 720, 60.0) == true) 60 else 30
+            val lowLat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && try {
+                caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+            } catch (_: Exception) { false }
+            CastProtocol.ReceiverCapabilities(
+                maxWidth = maxW,
+                maxHeight = maxH,
+                maxFps = maxFps,
+                maxMacroblocks = ((maxW / 16) * (maxH / 16)).coerceAtLeast(3600),
+                supportsLowLatency = lowLat,
+                decoderName = hw?.name ?: "Hardware AVC"
+            )
+        } catch (_: Exception) {
+            CastProtocol.ReceiverCapabilities()
+        }
+    }
+
+    private fun findHardwareAvcDecoderInfo(): MediaCodecInfo? {
+        return try {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            infos.firstOrNull { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MIME_TYPE, ignoreCase = true) } &&
+                    !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                    !info.name.startsWith("OMX.google.", ignoreCase = true)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun init(surface: Surface, width: Int = 1280, height: Int = 720) {
         if (!surface.isValid) {
             Log.w(TAG, "Cannot init decoder: provided Surface is not valid")
             return
         }
+        // Avoid tearing down an already healthy decoder configured for the exact same surface and dimensions
+        if (isReady && attachedSurface === surface && currentWidth == width && currentHeight == height) {
+            return
+        }
 
         currentWidth = width
         currentHeight = height
+        attachedSurface = surface
         try {
             stop()
-            val format = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time low-latency priority
+            val hwInfo = findHardwareAvcDecoderInfo()
+            val codec = if (hwInfo != null) {
+                MediaCodec.createByCodecName(hwInfo.name)
+            } else {
+                MediaCodec.createDecoderByType(MIME_TYPE)
+            }
+            decoderName = try { codec.name } catch (_: Exception) { "Hardware AVC" }
+            val caps = try { codec.codecInfo.getCapabilitiesForType(MIME_TYPE) } catch (_: Exception) { null }
+            val supportsLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && try {
+                caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+            } catch (_: Exception) { false }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val format = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
+                if (supportsLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             }
 
-            mediaCodec = MediaCodec.createDecoderByType(MIME_TYPE).apply {
-                try {
-                    configure(format, surface, null, 0)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Decoder low-latency config failed: ${e.message}, retrying standard config...")
-                    val safeFormat = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    }
-                    configure(safeFormat, surface, null, 0)
+            try {
+                codec.configure(format, surface, null, 0)
+            } catch (e: Exception) {
+                Log.w(TAG, "Decoder low-latency config failed: ${e.message}, retrying standard config...")
+                val safeFormat = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, 60)
                 }
-                start()
+                codec.configure(safeFormat, surface, null, 0)
             }
+            codec.start()
+
+            mediaCodec = codec
             isConfigured.set(true)
             isRunning.set(true)
             framesDecoded = 0L
             framesRendered = 0L
-            lastError = null
-            Log.i(TAG, "Hardware H.264 MediaCodec decoder started (${width}x${height} @ 60fps low-latency)")
+            droppedFrames = 0L
+            avgDecodeTimeMs = 0f
+            dropUntilNextKey = false
+            submitTimeByPts.clear()
+            Log.i(TAG, "Hardware H.264 MediaCodec decoder $decoderName started (${width}x${height}, lowLat=$supportsLowLatency)")
 
-            // If we cached SPS/PPS from previous frames before surface was attached, feed it now!
+            // If we cached SPS/PPS from previous frames before surface was attached, feed it first!
             cachedSpsPps?.let { sps ->
-                queueConfigBuffer(sps)
+                frameQueue.offer(EncodedPacket(sps, 0L, System.currentTimeMillis(), isConfig = true, isIdrOrSps = true))
             }
+
+            startDecoderWorker()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize MediaCodec decoder", e)
             lastError = "Init failed: ${e.message}"
@@ -90,55 +184,124 @@ class HardwareVideoDecoder {
         }
     }
 
-    private fun queueConfigBuffer(config: ByteArray) {
-        val codec = mediaCodec ?: return
-        try {
-            val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inputIndex >= 0) {
-                val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
-                inputBuffer.clear()
-                inputBuffer.put(config)
-                codec.queueInputBuffer(inputIndex, 0, config.size, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
-                Log.i(TAG, "Fed cached SPS/PPS config to newly initialized decoder (${config.size} bytes)")
+    private fun startDecoderWorker() {
+        val mySession = sessionSeq.incrementAndGet()
+        Thread({
+            while (isRunning.get() && sessionSeq.get() == mySession) {
+                val codec = mediaCodec ?: break
+                val packet = try {
+                    frameQueue.poll(12, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+
+                if (packet != null) {
+                    if (!packet.isConfig && !packet.isIdrOrSps && dropUntilNextKey) {
+                        droppedFrames++
+                    } else {
+                        try {
+                            val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+                            if (inputIndex >= 0) {
+                                val inputBuffer: ByteBuffer? = codec.getInputBuffer(inputIndex)
+                                inputBuffer?.clear()
+                                inputBuffer?.put(packet.data)
+                                val flags = if (packet.isConfig) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
+                                val effectivePts = if (packet.ptsUs > 0L) packet.ptsUs else System.nanoTime() / 1000L
+                                if (!packet.isConfig) {
+                                    submitTimeByPts[effectivePts] = System.currentTimeMillis()
+                                    if (submitTimeByPts.size > 32) {
+                                        val oldestKey = submitTimeByPts.keys.minOrNull()
+                                        if (oldestKey != null) submitTimeByPts.remove(oldestKey)
+                                    }
+                                    framesDecoded++
+                                }
+                                codec.queueInputBuffer(inputIndex, 0, packet.data.size, effectivePts, flags)
+                                if (packet.isIdrOrSps) dropUntilNextKey = false
+                            } else if (!packet.isConfig && !packet.isIdrOrSps) {
+                                dropUntilNextKey = true
+                                droppedFrames++
+                                triggerKeyframeRecovery()
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error submitting frame to MediaCodec: ${e.message}")
+                            lastError = "Decode error: ${e.message}"
+                        }
+                    }
+                }
+
+                drainOutput()
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to feed cached config buffer: ${e.message}")
+        }, "CarCast_DecoderWorker").start()
+    }
+
+    private fun triggerKeyframeRecovery() {
+        val now = System.currentTimeMillis()
+        val prev = lastKeyframeRequestMs.get()
+        if (now - prev >= 350L && lastKeyframeRequestMs.compareAndSet(prev, now)) {
+            onRequestKeyframe?.invoke()
         }
     }
 
     fun decodeFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long) {
-        // Cache SPS/PPS if observed in stream
-        if (isConfigData(data, offset, length)) {
-            val copy = ByteArray(length)
-            System.arraycopy(data, offset, copy, 0, length)
-            cachedSpsPps = copy
+        enqueueFrame(data, offset, length, ptsUs)
+    }
+
+    /**
+     * Enqueues incoming H.264 NAL payload without blocking the network selector thread.
+     * Preserves SPS/PPS & IDR dependencies so frame shedding never smears P-frame macroblocks.
+     */
+    fun enqueueFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long) {
+        if (length <= 0 || offset + length > data.size) return
+        val copy = ByteArray(length)
+        System.arraycopy(data, offset, copy, 0, length)
+
+        val isConfig = isConfigData(copy, 0, copy.size)
+        if (isConfig) {
+            cachedSpsPps = copy.clone()
         }
 
         if (!isRunning.get() || mediaCodec == null) {
             return
         }
 
-        try {
-            val codec = mediaCodec ?: return
-            val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inputIndex >= 0) {
-                val inputBuffer: ByteBuffer? = codec.getInputBuffer(inputIndex)
-                inputBuffer?.clear()
-                inputBuffer?.put(data, offset, length)
+        val isIdrOrSps = isConfig || CastProtocol.containsIdrOrSps(copy, 0, copy.size)
+        val packet = EncodedPacket(
+            data = copy,
+            ptsUs = ptsUs,
+            arrivalMs = System.currentTimeMillis(),
+            isConfig = isConfig,
+            isIdrOrSps = isIdrOrSps
+        )
 
-                val flags = if (isConfigData(data, offset, length)) {
-                    MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                } else 0
-
-                codec.queueInputBuffer(inputIndex, 0, length, ptsUs, flags)
-                framesDecoded++
+        if (isConfig) {
+            while (!frameQueue.offer(packet)) {
+                val evicted = frameQueue.poll() ?: break
+                if (!evicted.isConfig) droppedFrames++
             }
-
-            // Drain decoded frames to surface
-            drainOutput()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error decoding H.264 video frame: ${e.message}")
-            lastError = "Decode error: ${e.message}"
+        } else if (isIdrOrSps) {
+            // Fresh keyframe: flush stale queued P-frames so LCD snaps immediately to live state
+            if (frameQueue.size >= 2) {
+                val preserved = ArrayList<EncodedPacket>()
+                val drained = ArrayList<EncodedPacket>(10)
+                frameQueue.drainTo(drained)
+                for (item in drained) {
+                    if (item.isConfig) preserved.add(item) else droppedFrames++
+                }
+                preserved.forEach { frameQueue.offer(it) }
+            }
+            dropUntilNextKey = false
+            if (!frameQueue.offer(packet)) {
+                frameQueue.poll()
+                frameQueue.offer(packet)
+            }
+        } else {
+            if (dropUntilNextKey) {
+                droppedFrames++
+            } else if (!frameQueue.offer(packet)) {
+                dropUntilNextKey = true
+                droppedFrames++
+                triggerKeyframeRecovery()
+            }
         }
     }
 
@@ -151,13 +314,24 @@ class HardwareVideoDecoder {
             while (outputIndex >= 0 || outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val newFormat = codec.outputFormat
-                    val w = newFormat.getInteger(MediaFormat.KEY_WIDTH)
-                    val h = newFormat.getInteger(MediaFormat.KEY_HEIGHT)
+                    val rawW = if (newFormat.containsKey(MediaFormat.KEY_WIDTH)) newFormat.getInteger(MediaFormat.KEY_WIDTH) else currentWidth
+                    val rawH = if (newFormat.containsKey(MediaFormat.KEY_HEIGHT)) newFormat.getInteger(MediaFormat.KEY_HEIGHT) else currentHeight
+                    val cropLeft = if (newFormat.containsKey("crop-left")) newFormat.getInteger("crop-left") else 0
+                    val cropRight = if (newFormat.containsKey("crop-right")) newFormat.getInteger("crop-right") else (rawW - 1)
+                    val cropTop = if (newFormat.containsKey("crop-top")) newFormat.getInteger("crop-top") else 0
+                    val cropBottom = if (newFormat.containsKey("crop-bottom")) newFormat.getInteger("crop-bottom") else (rawH - 1)
+                    val w = (cropRight - cropLeft + 1).coerceAtLeast(16)
+                    val h = (cropBottom - cropTop + 1).coerceAtLeast(16)
                     Log.i(TAG, "Decoder output format changed: ${w}x${h}")
                     currentWidth = w
                     currentHeight = h
                     onResolutionChanged?.invoke(w, h)
                 } else if (outputIndex >= 0) {
+                    val submittedMs = submitTimeByPts.remove(bufferInfo.presentationTimeUs)
+                    if (submittedMs != null) {
+                        val decMs = (System.currentTimeMillis() - submittedMs).toFloat().coerceIn(0.2f, 200f)
+                        avgDecodeTimeMs = if (avgDecodeTimeMs <= 0f) decMs else (avgDecodeTimeMs * 0.85f + decMs * 0.15f)
+                    }
                     // Render directly to surface (render = true)
                     codec.releaseOutputBuffer(outputIndex, true)
                     framesRendered++
@@ -187,6 +361,9 @@ class HardwareVideoDecoder {
 
     fun stop() {
         isRunning.set(false)
+        sessionSeq.incrementAndGet()
+        frameQueue.clear()
+        submitTimeByPts.clear()
         try {
             mediaCodec?.stop()
             mediaCodec?.release()

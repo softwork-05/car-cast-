@@ -1,8 +1,10 @@
 package com.carcast.mirror.ui.screens
 
+import android.content.Intent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,6 +27,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,21 +58,27 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import com.carcast.mirror.R
 import com.carcast.mirror.engine.PlatformHelper
+import com.carcast.mirror.engine.androidcast.CastProtocol
 import com.carcast.mirror.model.AspectRatioMode
 import com.carcast.mirror.model.ConnectedClient
 import com.carcast.mirror.model.DeviceType
 import com.carcast.mirror.model.DisplayConfig
+import com.carcast.mirror.service.AndroidReceiverDiagnostics
 import com.carcast.mirror.service.CarCastService
 import com.carcast.mirror.ui.components.FloatingControlPill
+import com.carcast.mirror.ui.theme.ElectricCyan
 import com.carcast.mirror.ui.theme.ErrorRed
+import com.carcast.mirror.ui.theme.NeonGreen
 import com.carcast.mirror.ui.theme.TextPrimary
 import com.carcast.mirror.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
@@ -83,10 +97,29 @@ fun MirroringScreen(
     var showControls by remember { mutableStateOf(true) }
     var lastInteractionTime by remember { mutableStateOf(System.currentTimeMillis()) }
     var isPaymentDialogOpen by remember { mutableStateOf(false) }
+    var isQrAutoHidden by remember { mutableStateOf(false) }
+    var lastPhoneTouchMs by remember { mutableStateOf(0L) }
     val audioFocusRequester = remember { FocusRequester() }
+
+    val latestConfig by rememberUpdatedState(config)
+    val latestClient by rememberUpdatedState(client)
 
     val streamAspect by service.streamAspectRatio.collectAsState()
     val androidDiag by service.androidDiagnostics.collectAsState()
+
+    // Auto-restore QRs after 6s of touch inactivity when auto-hide is enabled
+    LaunchedEffect(isQrAutoHidden, lastPhoneTouchMs) {
+        if (isQrAutoHidden) {
+            delay(6000)
+            isQrAutoHidden = false
+        }
+    }
+
+    LaunchedEffect(config.showPaymentSidePanels) {
+        if (config.showPaymentSidePanels) {
+            isQrAutoHidden = false
+        }
+    }
 
     // Pass aspect ratio mode changes to service (for native OpenGL AirPlay pipeline)
     LaunchedEffect(config.aspectRatioMode) {
@@ -154,9 +187,10 @@ fun MirroringScreen(
             (containerWidth - videoWidth) / 2f
         } else 0f
 
-        // Only offer side panels if at least 110 dp of width exists on each side (guaranteeing reliably scannable QRs)
-        val canShowSidePanels = isStreamPortrait && isContainerLandscape && config.aspectRatioMode == AspectRatioMode.FIT && sideMargin >= 110f
-        val shouldDisplaySidePanels = canShowSidePanels && config.showPaymentSidePanels
+        // Offer side panels if at least 96 dp of horizontal margin exists on each side
+        val canShowSidePanels = isStreamPortrait && isContainerLandscape && config.aspectRatioMode == AspectRatioMode.FIT && sideMargin >= 96f
+        val shouldDisplaySidePanels = canShowSidePanels && config.showPaymentSidePanels && !isQrAutoHidden
+        val layoutSignature = "${config.aspectRatioMode}_${config.rotationDegrees}_${shouldDisplaySidePanels}_${streamAspect}"
 
         // --- 1. Video Surface View (Hardware MediaCodec Target & Touch Dispatcher) ---
         // For AirPlay (iOS): Keep SurfaceView full-screen! OpenGL VideoPipeline handles authoritative FIT_CENTER.
@@ -166,7 +200,7 @@ fun MirroringScreen(
         } else if (streamAspect > 0.05f) {
             when (config.aspectRatioMode) {
                 AspectRatioMode.FIT -> {
-                    // Fit Screen: show full uncropped content with black letterbox/pillarbox
+                    // Fit Screen: show full uncropped content maximizing height/width without distortion
                     Modifier
                         .aspectRatio(streamAspect, matchHeightConstraintsFirst = (streamAspect < containerAspect))
                         .fillMaxSize()
@@ -182,8 +216,8 @@ fun MirroringScreen(
         }
 
         AndroidView(
-            factory = { context ->
-                SurfaceView(context).apply {
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             service.activeSurface = holder.surface
@@ -199,36 +233,29 @@ fun MirroringScreen(
                         }
                     })
 
-                    // Reverse Touch Listener: Dispatch touches back to phone
+                    // Reverse Touch Listener: Always uses live latestConfig & current SurfaceView bounds
                     setOnTouchListener { v, event ->
                         val w = v.width.toFloat()
                         val h = v.height.toFloat()
+                        val activeCfg = latestConfig
+                        val activeClient = latestClient
                         if (w > 0 && h > 0) {
-                            var xRatio = (event.x / w).coerceIn(0f, 1f)
-                            var yRatio = (event.y / h).coerceIn(0f, 1f)
-
-                            // Correct for manual screen rotation if configured
-                            when (config.rotationDegrees) {
-                                90 -> {
-                                    val oldX = xRatio
-                                    xRatio = yRatio
-                                    yRatio = 1f - oldX
-                                }
-                                180 -> {
-                                    xRatio = 1f - xRatio
-                                    yRatio = 1f - yRatio
-                                }
-                                270 -> {
-                                    val oldX = xRatio
-                                    xRatio = 1f - yRatio
-                                    yRatio = oldX
-                                }
-                            }
+                            val rawXRatio = (event.x / w).coerceIn(0f, 1f)
+                            val rawYRatio = (event.y / h).coerceIn(0f, 1f)
+                            val (xRatio, yRatio) = CastProtocol.mapTouchCoordinates(
+                                rawXRatio,
+                                rawYRatio,
+                                activeCfg.rotationDegrees
+                            )
 
                             val actionStr = when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN -> {
                                     showControls = true
                                     lastInteractionTime = System.currentTimeMillis()
+                                    if (activeCfg.autoHideQrOnInteraction && activeCfg.showPaymentSidePanels) {
+                                        isQrAutoHidden = true
+                                        lastPhoneTouchMs = System.currentTimeMillis()
+                                    }
                                     "down"
                                 }
                                 MotionEvent.ACTION_MOVE -> "move"
@@ -237,14 +264,21 @@ fun MirroringScreen(
                                 else -> null
                             }
 
-                            if (actionStr != null && config.isTouchControlEnabled) {
-                                if (client?.deviceType == DeviceType.ANDROID_CAST) {
+                            if (actionStr != null && activeCfg.isTouchControlEnabled) {
+                                if (activeClient?.deviceType == DeviceType.ANDROID_CAST) {
                                     service.dispatchTouchEvent(actionStr, xRatio, yRatio)
                                 }
                             }
                         }
                         true
                     }
+                }
+            },
+            update = { surfaceView ->
+                // Trigger clean layout pass when aspect ratio, rotation, or side panel visibility changes
+                if (surfaceView.tag != layoutSignature) {
+                    surfaceView.tag = layoutSignature
+                    surfaceView.requestLayout()
                 }
             },
             modifier = surfaceModifier
@@ -255,7 +289,6 @@ fun MirroringScreen(
         )
 
         // --- 2. Intelligent Payment QR Side Panels (Left: NayaPay, Right: Easypaisa) ---
-        // Displayed only when phone is in portrait orientation on landscape Car LCDs with ample side margins.
         if (shouldDisplaySidePanels) {
             // LEFT SIDE: NayaPay QR Card
             PaymentSidePanelCard(
@@ -264,7 +297,7 @@ fun MirroringScreen(
                 accountNo = "PK18NAYA1234503349299961",
                 accentColor = Color(0xFFFF5722),
                 qrDrawableId = R.drawable.qr_nayapay,
-                maxWidthDp = sideMargin - 6f,
+                maxWidthDp = sideMargin - 4f,
                 onClick = { isPaymentDialogOpen = true },
                 modifier = Modifier.align(Alignment.CenterStart)
             )
@@ -276,10 +309,40 @@ fun MirroringScreen(
                 accountNo = "PK22TMFB0000000052413891",
                 accentColor = Color(0xFF00C853),
                 qrDrawableId = R.drawable.qr_easypaisa,
-                maxWidthDp = sideMargin - 6f,
+                maxWidthDp = sideMargin - 4f,
                 onClick = { isPaymentDialogOpen = true },
                 modifier = Modifier.align(Alignment.CenterEnd)
             )
+
+            // 1-Tap Expand Mirroring Button (Hides both payment QR panels immediately)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 10.dp, bottom = 10.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xD9161B22))
+                    .border(1.dp, ElectricCyan.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                    .clickable {
+                        onUpdateConfig(config.copy(showPaymentSidePanels = false))
+                        lastInteractionTime = System.currentTimeMillis()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.OpenInFull,
+                    contentDescription = "Expand Mirroring",
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Expand Mirroring",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
 
         // --- 3. Floating Auto-Hiding Control Pill (Top Center Edge) ---
@@ -301,9 +364,15 @@ fun MirroringScreen(
             clientName = client?.deviceName ?: "Connected Device",
             extraInfo = extraInfo,
             canShowSidePanels = canShowSidePanels,
-            isSidePanelsEnabled = config.showPaymentSidePanels,
+            isSidePanelsEnabled = config.showPaymentSidePanels && !isQrAutoHidden,
             onToggleSidePanels = {
+                isQrAutoHidden = false
                 onUpdateConfig(config.copy(showPaymentSidePanels = !config.showPaymentSidePanels))
+                lastInteractionTime = System.currentTimeMillis()
+            },
+            isPerfMonitorEnabled = config.showPerformanceMonitor,
+            onTogglePerfMonitor = {
+                onUpdateConfig(config.copy(showPerformanceMonitor = !config.showPerformanceMonitor))
                 lastInteractionTime = System.currentTimeMillis()
             },
             onToggleAspectRatio = {
@@ -330,6 +399,36 @@ fun MirroringScreen(
                 .align(Alignment.TopCenter)
                 .padding(top = 16.dp)
         )
+
+        // Real-Time Performance Monitor Overlay (Toggleable HUD)
+        if (config.showPerformanceMonitor && client?.deviceType == DeviceType.ANDROID_CAST) {
+            PerformanceMonitorOverlay(
+                diagnostics = androidDiag,
+                onExportLogs = {
+                    val file = service.exportDiagnosticLogs(context)
+                    if (file != null) {
+                        Toast.makeText(context, "Saved log: ${file.name}", Toast.LENGTH_SHORT).show()
+                        try {
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Export CarCast Performance Logs"))
+                        } catch (_: Exception) {}
+                    } else {
+                        Toast.makeText(context, "Failed to export diagnostic logs", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onClose = {
+                    onUpdateConfig(config.copy(showPerformanceMonitor = false))
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 10.dp, bottom = 10.dp)
+            )
+        }
 
         // Error Banner if decoder experienced error
         if (androidDiag.lastError != null && showControls) {
@@ -371,8 +470,8 @@ private fun PaymentSidePanelCard(
         modifier = modifier
             .fillMaxHeight()
             .widthIn(max = maxWidthDp.dp)
-            .padding(horizontal = 6.dp, vertical = 12.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .padding(horizontal = 3.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(Color(0xE60D121D))
             .border(
                 1.5.dp,
@@ -383,10 +482,10 @@ private fun PaymentSidePanelCard(
                         Color(0xFF1E293B)
                     )
                 ),
-                RoundedCornerShape(16.dp)
+                RoundedCornerShape(14.dp)
             )
             .clickable { onClick() }
-            .padding(10.dp),
+            .padding(6.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -423,9 +522,9 @@ private fun PaymentSidePanelCard(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .aspectRatio(1f)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Color.White)
-                    .padding(6.dp),
+                    .padding(4.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Image(
@@ -474,6 +573,114 @@ private fun PaymentSidePanelCard(
                     )
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PerformanceMonitorOverlay(
+    diagnostics: AndroidReceiverDiagnostics,
+    onExportLogs: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .widthIn(min = 240.dp, max = 330.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xD90D1117))
+            .border(1.dp, ElectricCyan.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "PERF MONITOR",
+                color = ElectricCyan,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = FontFamily.Monospace
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(ElectricCyan.copy(alpha = 0.16f))
+                        .clickable { onExportLogs() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = "Export Logs",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(11.dp)
+                    )
+                    Text(
+                        text = "Export Logs",
+                        color = ElectricCyan,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Hide Perf Monitor",
+                    tint = TextSecondary,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clickable { onClose() }
+                )
+            }
+        }
+
+        val fpsColor = when {
+            diagnostics.fps >= 26 -> NeonGreen
+            diagnostics.fps >= 18 -> Color(0xFFFFB74D)
+            else -> ErrorRed
+        }
+        Text(
+            text = "Res: ${diagnostics.streamWidth}x${diagnostics.streamHeight} • ${"%.2f".format(diagnostics.videoBitrateMbps)} Mbps",
+            color = TextPrimary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = "FPS Cap:${diagnostics.captureFps} Enc:${diagnostics.encodedFps} Disp:${diagnostics.fps}",
+            color = fpsColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = "Lat Enc:${"%.1f".format(diagnostics.encodeTimeMs)}ms RTT:${"%.1f".format(diagnostics.networkRttMs)}ms Dec:${"%.1f".format(diagnostics.decodeTimeMs)}ms",
+            color = TextPrimary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = "E2E:~${"%.0f".format(diagnostics.estimatedE2eLatencyMs)}ms | Q S:${diagnostics.senderQueueSize}/8 R:${diagnostics.receiverQueueSize}/10 | Drop:${diagnostics.droppedFrames}",
+            color = TextSecondary,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        if (diagnostics.encoderName.isNotBlank() || diagnostics.decoderName.isNotBlank()) {
+            Text(
+                text = "Codec: ${diagnostics.encoderName.ifBlank { "?" }} -> ${diagnostics.decoderName.ifBlank { "?" }}",
+                color = TextSecondary,
+                fontSize = 8.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

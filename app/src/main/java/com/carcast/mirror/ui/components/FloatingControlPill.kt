@@ -23,8 +23,10 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -64,6 +66,8 @@ fun FloatingControlPill(
     canShowSidePanels: Boolean = false,
     isSidePanelsEnabled: Boolean = false,
     onToggleSidePanels: (() -> Unit)? = null,
+    isPerfMonitorEnabled: Boolean = false,
+    onTogglePerfMonitor: (() -> Unit)? = null,
     onDisconnect: () -> Unit,
     audioFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier
@@ -192,13 +196,23 @@ fun FloatingControlPill(
                 onClick = onToggleAspectRatio
             )
 
-            // Side Payment QR Panels Toggle (Only visible when side space is available)
+            // Side Payment QR Panels / Expand Mirroring Toggle (Only visible when side space is available)
             if (canShowSidePanels && onToggleSidePanels != null) {
                 PillIconButton(
-                    icon = Icons.Default.QrCode,
-                    tooltip = if (isSidePanelsEnabled) "Side QRs: ON" else "Side QRs: OFF",
+                    icon = if (isSidePanelsEnabled) Icons.Default.OpenInFull else Icons.Default.QrCode,
+                    tooltip = if (isSidePanelsEnabled) "Expand Mirroring (Hide QRs)" else "Show Payment QRs",
                     tint = if (isSidePanelsEnabled) Color(0xFFFF9100) else TextSecondary,
                     onClick = onToggleSidePanels
+                )
+            }
+
+            // Real-Time Performance Monitor HUD Toggle
+            if (onTogglePerfMonitor != null) {
+                PillIconButton(
+                    icon = Icons.Default.Speed,
+                    tooltip = if (isPerfMonitorEnabled) "Perf HUD: ON" else "Perf HUD: OFF",
+                    tint = if (isPerfMonitorEnabled) ElectricCyan else TextSecondary,
+                    onClick = onTogglePerfMonitor
                 )
             }
 
