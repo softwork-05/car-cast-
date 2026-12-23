@@ -1,5 +1,13 @@
 # CarCastMirror Release Notes & Verification History
 
+## Version 1.0.18 (Build 18) — 23 December 2026
+- **Phone Number on Both Payment QR Cards**: Displayed **`03349299961`** and account holder name (`MUHAMMAD MUSTAJAB HAIDER`) clearly on both NayaPay and Easypaisa QR cards across Receiver Home, Mirroring side panels/bottom cards/persistent dock, and the full-screen Payment Dialog. Original `qr_nayapay.png` and `qr_easypaisa.png` assets remain completely unmodified.
+- **Always-Visible QR Codes Across All States**: Embedded `AlwaysVisiblePaymentQrSection` on the Receiver's main screen in both portrait and landscape layouts regardless of connection status (`IDLE`, `CONNECTING`, `DISCONNECTED`, `ERROR`). Added `BOTTOM_CARDS` and `PersistentMirroringQrDock` during active mirroring so QRs and `03349299961` stay accessible in every orientation and state. Defaulted `showPaymentSidePanels = true` and `autoHideQrOnInteraction = false`.
+- **Reliable Automatic Updates**: Added draft/prerelease filtering in `GitHubUpdateManager`, duplicate notification suppression via `last_notified_version_code` (`shouldNotifyForVersion`), 6-hour WorkManager periodic update checks alongside launch checks, APK verification before notifying ready-to-install, and release notes preview in update notifications without interrupting active mirroring sessions.
+- **New Automated Tests**: Added `PaymentAndUpdateReliabilityTest` covering phone number, account holder name, visibility across all `ConnectionStatus` values, responsive `MirroringQrPresentation` modes, and update notification deduplication.
+
+---
+
 ## Version 1.0.10 (Build 10) — 20 November 2026
 - **Android TV & Google TV Full Support**: Added native `LEANBACK_LAUNCHER` integration, TV remote D-Pad navigation, automatic TV Receiver mode, high-contrast 10-foot UI, and optional touchscreen hardware requirements.
 - **Windows PC Screen Mirroring Receiver**: Dedicated standalone desktop receiver for Windows 10/11 with W3C WebCodecs hardware GPU decoding, stereo PCM audio playback, bidirectional mouse reverse-touch control, and 1-click launcher (`run-windows-receiver.bat`).

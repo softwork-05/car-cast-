@@ -263,7 +263,7 @@ git add release.ps1
 
 $gitStatus = git status --porcelain
 if ($gitStatus) {
-    $commitMsg = if ($Message -ne "") { $Message } else { "Release ${ReleaseTag}: Zero-Stutter Async Mirroring Pipeline, Crisp Full HD, Portrait Expand Layout & Real-Time Perf Monitor (Build $NewVersionCode)" }
+    $commitMsg = if ($Message -ne "") { $Message } else { "Release ${ReleaseTag}: Always-Visible Payment QRs with Phone Number 03349299961 & Reliable Auto-Updates (Build $NewVersionCode)" }
     Write-Host "Creating Git commit: '$commitMsg'..." -ForegroundColor Cyan
     git commit -m "$commitMsg"
 } else {
@@ -312,6 +312,8 @@ SHA-256: $apkHash  CarCastMirror.apk
 ---
 
 ### ✨ Key Features & Improvements
+- 💳 **Phone Number & Always-Visible Payment QR Cards**: Both **NayaPay** and **Easypaisa** QR cards now clearly display **`03349299961`** and account holder name (`MUHAMMAD MUSTAJAB HAIDER`) while keeping the original `qr_nayapay.png` and `qr_easypaisa.png` assets unchanged. QR codes remain visible on the Receiver main screen across all states (`IDLE`, `CONNECTING`, `DISCONNECTED`, `ERROR`) in both portrait and landscape layouts, and remain accessible during active mirroring via side panels, bottom cards, or a persistent compact QR dock.
+- 🔄 **Reliable Automatic Updates**: Checks stable GitHub Releases on app launch and every 6 hours via WorkManager, filters out drafts/prereleases, suppresses duplicate notifications (`last_notified_version_code`), includes release notes in update notifications, verifies APK integrity before install, and never interrupts an active mirroring session without user consent.
 - ⚡ **Low-Latency Async Mirroring Pipeline & Crisp Small Text**: Replaced blocking MediaCodec/WebSocket synchronous calls with bounded non-blocking send/receive queues (`ArrayBlockingQueue`), enabled `TCP_NODELAY`, prioritized hardware H.264 High/Main VBR encoding with `KEY_MAX_B_FRAMES=0`, and implemented H.264 IDR-safe frame shedding so P-frames never corrupt or smear during fast scrolling. Eliminates permanent 720p degradation with smooth bitrate adaptation (`3.0–8.5 Mbps`) and hysteresis recovery.
 - 🔍 **Maximized Portrait Mirroring & Expand Button**: Tightened NayaPay/Easypaisa side card margins, added a 1-tap **Expand Mirroring** button, added **Auto-Hide QRs on Touch** (6s idle restore), preserved original scannable QR images without video distortion, and fixed live Reverse Touch coordinate remapping across rotations and layout changes.
 - 📊 **Real-Time Performance Monitor HUD & Log Export**: Toggleable overlay displaying actual encoded resolution, Capture/Encoded/Displayed FPS, bitrate (Mbps), encode/decode times, WebSocket ping/pong RTT, estimated E2E latency, queue depths, dropped frames, encoder/decoder names, and 1-tap log export.

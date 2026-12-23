@@ -127,7 +127,7 @@ class MirroringPipelineOptimizationTest {
         val cfg = DisplayConfig()
         assertTrue(cfg.isAudioMuted)
         assertFalse(cfg.isMirroringAudioEnabled)
-        assertTrue(cfg.autoHideQrOnInteraction)
+        assertFalse(cfg.autoHideQrOnInteraction)
         assertFalse(cfg.showPerformanceMonitor)
         assertEquals(QualityProfile.AUTO, cfg.qualityProfile)
         assertEquals(30, QualityProfile.AUTO.targetFps)

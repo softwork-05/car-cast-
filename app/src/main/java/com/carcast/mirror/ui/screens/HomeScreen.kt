@@ -70,6 +70,7 @@ import com.carcast.mirror.engine.PlatformHelper
 import com.carcast.mirror.engine.airplay.AirPlayDebugLogger
 import com.carcast.mirror.model.ConnectionStatus
 import com.carcast.mirror.model.DisplayConfig
+import com.carcast.mirror.ui.components.AlwaysVisiblePaymentQrSection
 import com.carcast.mirror.ui.components.AutomotiveCard
 import com.carcast.mirror.ui.components.GlowingStatusRing
 import com.carcast.mirror.ui.components.InstructionStep
@@ -434,6 +435,15 @@ fun HomeScreen(
                         onOpenPayment = { isPaymentDialogOpen = true }
                     )
 
+                    // Always-Visible Payment QR Cards (NayaPay & Easypaisa with 03349299961)
+                    AlwaysVisiblePaymentQrSection(
+                        compact = true,
+                        onOpenFullPayment = { isPaymentDialogOpen = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(215.dp)
+                    )
+
                     // iPhone Card (Portrait)
                     StepInstructionCard(
                         platformTitle = "iPhone / iPad (AirPlay)",
@@ -491,7 +501,7 @@ fun HomeScreen(
                         )
                     }
 
-                    // Right Panel: Platform Instructions (iPhone & Android)
+                    // Right Panel: Always-Visible Payment QRs + Compact Platform Instructions
                     Column(
                         modifier = Modifier
                             .weight(1.2f)
@@ -499,6 +509,21 @@ fun HomeScreen(
                             .then(if (isShortHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        // Always-Visible Payment QR Cards (visible in IDLE, CONNECTING, DISCONNECTED, ERROR)
+                        AlwaysVisiblePaymentQrSection(
+                            compact = isShortHeight,
+                            onOpenFullPayment = { isPaymentDialogOpen = true },
+                            modifier = if (isShortHeight) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(210.dp)
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .weight(1.15f)
+                            }
+                        )
+
                         StepInstructionCard(
                             platformTitle = "iPhone / iPad (AirPlay)",
                             platformIcon = Icons.Default.PhoneIphone,
@@ -508,7 +533,7 @@ fun HomeScreen(
                                 InstructionStep(2, Icons.Default.TouchApp, "Swipe down to open Control Center"),
                                 InstructionStep(3, Icons.Default.DirectionsCar, "Tap Screen Mirroring -> Select '${displayConfig.broadcastName}'")
                             ),
-                            modifier = if (isShortHeight) Modifier.fillMaxWidth() else Modifier.weight(1f)
+                            modifier = if (isShortHeight) Modifier.fillMaxWidth() else Modifier.weight(0.95f)
                         )
 
                         StepInstructionCard(
@@ -520,7 +545,7 @@ fun HomeScreen(
                                 InstructionStep(2, Icons.Default.Wifi, "Enter Car LCD IP: ${networkInfo.ipAddress}"),
                                 InstructionStep(3, Icons.Default.Cast, "Tap Start Mirroring • 60 FPS live screen & touch")
                             ),
-                            modifier = if (isShortHeight) Modifier.fillMaxWidth() else Modifier.weight(1f)
+                            modifier = if (isShortHeight) Modifier.fillMaxWidth() else Modifier.weight(0.95f)
                         )
                     }
                 }

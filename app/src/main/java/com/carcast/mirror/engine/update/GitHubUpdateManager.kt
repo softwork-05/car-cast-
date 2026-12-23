@@ -58,6 +58,16 @@ class GitHubUpdateManager(private val context: Context) {
         private const val TAG = "CarCast_Updater"
         const val DEFAULT_REPO = "softwork-05/car-cast-"
 
+        fun shouldNotifyForVersion(
+            latestVersionCode: Long,
+            lastNotifiedVersionCode: Long,
+            installedVersionCode: Long
+        ): Boolean {
+            if (latestVersionCode <= 0L) return false
+            if (latestVersionCode <= installedVersionCode) return false
+            return latestVersionCode > lastNotifiedVersionCode
+        }
+
         fun formatTimestamp(timestampMs: Long): String {
             if (timestampMs <= 0L) return "Never"
             return try {
@@ -261,6 +271,11 @@ class GitHubUpdateManager(private val context: Context) {
 
             val response = connection.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(response)
+            if (json.optBoolean("draft", false) || json.optBoolean("prerelease", false)) {
+                return@withContext Result.failure(
+                    Exception("Latest GitHub release is a draft or prerelease; waiting for a stable release.")
+                )
+            }
 
             val tagName = json.optString("tag_name", "").removePrefix("v").removePrefix("V").trim()
             val body = json.optString("body", "No release notes provided.")

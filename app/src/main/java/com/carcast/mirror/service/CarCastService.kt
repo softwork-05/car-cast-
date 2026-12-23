@@ -33,7 +33,9 @@ import com.carcast.mirror.model.DeviceType
 import com.carcast.mirror.model.DisplayConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -116,6 +118,7 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
 
     private var lastDiagUpdate = 0L
     private val framesReceivedCounter = AtomicLong(0L)
+    private var disconnectResetJob: Job? = null
     @Volatile
     private var latestSenderPerf = CastProtocol.SenderPerfStats()
 
@@ -383,6 +386,7 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
 
     override fun onClientConnected(client: ConnectedClient) {
         serviceScope.launch {
+            disconnectResetJob?.cancel()
             _connectedClient.value = client
             _connectionStatus.value = ConnectionStatus.CONNECTING
             updateNotification("Connecting to ${client.deviceName}...")
@@ -402,6 +406,7 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
 
     override fun onStreamStarted(client: ConnectedClient) {
         serviceScope.launch {
+            disconnectResetJob?.cancel()
             _connectedClient.value = client
             _connectionStatus.value = ConnectionStatus.STREAMING
             updateNotification("Mirroring active: ${client.deviceName}")
@@ -588,10 +593,13 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
 
     override fun onClientDisconnected() {
         serviceScope.launch {
+            val wasActive = _connectedClient.value != null ||
+                _connectionStatus.value == ConnectionStatus.CONNECTING ||
+                _connectionStatus.value == ConnectionStatus.STREAMING
             videoDecoder.stop()
             audioTrack.stop()
-            _connectionStatus.value = ConnectionStatus.IDLE
             _connectedClient.value = null
+            _connectionStatus.value = if (wasActive) ConnectionStatus.DISCONNECTED else ConnectionStatus.IDLE
             _androidDiagnostics.value = _androidDiagnostics.value.copy(
                 senderConnected = false,
                 decoderInitialized = false,
@@ -602,7 +610,17 @@ class CarCastService : Service(), AirPlayStreamListener, AndroidCastListener {
             )
             val port = airplayEngine?.boundPort ?: 7000
             updateNotification("Ready for connections • AirPlay Port $port")
-            AirPlayDebugLogger.log("[STREAM:DISCONNECT] Client disconnected")
+            AirPlayDebugLogger.log("[STREAM:DISCONNECT] Client disconnected (wasActive=$wasActive)")
+
+            disconnectResetJob?.cancel()
+            if (wasActive) {
+                disconnectResetJob = serviceScope.launch {
+                    delay(5000)
+                    if (_connectionStatus.value == ConnectionStatus.DISCONNECTED) {
+                        _connectionStatus.value = ConnectionStatus.IDLE
+                    }
+                }
+            }
         }
     }
 

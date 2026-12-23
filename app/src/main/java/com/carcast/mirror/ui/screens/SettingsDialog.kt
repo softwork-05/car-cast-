@@ -480,7 +480,7 @@ fun SettingsDialog(
                     ) {
                         Column {
                             Text("Automatically Check for Updates", color = TextPrimary, fontSize = 13.sp)
-                            Text("Background check every 24 hours & on app launch", color = TextSecondary, fontSize = 11.sp)
+                            Text("Background check every 6 hours & on app launch", color = TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
                             checked = autoCheckUpdates,

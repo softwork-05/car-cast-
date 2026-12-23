@@ -73,9 +73,13 @@ import com.carcast.mirror.model.AspectRatioMode
 import com.carcast.mirror.model.ConnectedClient
 import com.carcast.mirror.model.DeviceType
 import com.carcast.mirror.model.DisplayConfig
+import com.carcast.mirror.model.MirroringQrPresentation
+import com.carcast.mirror.model.PaymentAccountConfig
 import com.carcast.mirror.service.AndroidReceiverDiagnostics
 import com.carcast.mirror.service.CarCastService
 import com.carcast.mirror.ui.components.FloatingControlPill
+import com.carcast.mirror.ui.components.PaymentQrCard
+import com.carcast.mirror.ui.components.PersistentMirroringQrDock
 import com.carcast.mirror.ui.theme.ElectricCyan
 import com.carcast.mirror.ui.theme.ErrorRed
 import com.carcast.mirror.ui.theme.NeonGreen
@@ -187,10 +191,28 @@ fun MirroringScreen(
             (containerWidth - videoWidth) / 2f
         } else 0f
 
-        // Offer side panels if at least 96 dp of horizontal margin exists on each side
-        val canShowSidePanels = isStreamPortrait && isContainerLandscape && config.aspectRatioMode == AspectRatioMode.FIT && sideMargin >= 96f
-        val shouldDisplaySidePanels = canShowSidePanels && config.showPaymentSidePanels && !isQrAutoHidden
-        val layoutSignature = "${config.aspectRatioMode}_${config.rotationDegrees}_${shouldDisplaySidePanels}_${streamAspect}"
+        val videoHeight = if (!isStreamPortrait && !isContainerLandscape && streamAspect > 0.05f) {
+            containerWidth / streamAspect
+        } else {
+            containerHeight
+        }
+        val bottomMargin = if (!isStreamPortrait && !isContainerLandscape && config.aspectRatioMode == AspectRatioMode.FIT) {
+            (containerHeight - videoHeight) / 2f
+        } else 0f
+
+        val qrPresentation = PaymentAccountConfig.determineMirroringQrPresentation(
+            isContainerLandscape = isContainerLandscape,
+            isStreamPortrait = isStreamPortrait,
+            aspectRatioMode = config.aspectRatioMode,
+            sideMarginDp = sideMargin,
+            bottomMarginDp = bottomMargin,
+            showSidePanels = config.showPaymentSidePanels,
+            isQrTemporarilyHidden = isQrAutoHidden
+        )
+
+        // Offer side panels if at least 88 dp of horizontal margin exists on each side
+        val canShowSidePanels = isStreamPortrait && isContainerLandscape && config.aspectRatioMode == AspectRatioMode.FIT && sideMargin >= 88f
+        val layoutSignature = "${config.aspectRatioMode}_${config.rotationDegrees}_${qrPresentation}_${streamAspect}"
 
         // --- 1. Video Surface View (Hardware MediaCodec Target & Touch Dispatcher) ---
         // For AirPlay (iOS): Keep SurfaceView full-screen! OpenGL VideoPipeline handles authoritative FIT_CENTER.
@@ -288,59 +310,102 @@ fun MirroringScreen(
                 }
         )
 
-        // --- 2. Intelligent Payment QR Side Panels (Left: NayaPay, Right: Easypaisa) ---
-        if (shouldDisplaySidePanels) {
-            // LEFT SIDE: NayaPay QR Card
-            PaymentSidePanelCard(
-                title = "NayaPay",
-                subtitle = "mustajab.512@nayapay",
-                accountNo = "PK18NAYA1234503349299961",
-                accentColor = Color(0xFFFF5722),
-                qrDrawableId = R.drawable.qr_nayapay,
-                maxWidthDp = sideMargin - 4f,
-                onClick = { isPaymentDialogOpen = true },
-                modifier = Modifier.align(Alignment.CenterStart)
-            )
-
-            // RIGHT SIDE: Easypaisa QR Card
-            PaymentSidePanelCard(
-                title = "easypaisa",
-                subtitle = "MUHAMMAD MUSTAJAB HAIDER",
-                accountNo = "PK22TMFB0000000052413891",
-                accentColor = Color(0xFF00C853),
-                qrDrawableId = R.drawable.qr_easypaisa,
-                maxWidthDp = sideMargin - 4f,
-                onClick = { isPaymentDialogOpen = true },
-                modifier = Modifier.align(Alignment.CenterEnd)
-            )
-
-            // 1-Tap Expand Mirroring Button (Hides both payment QR panels immediately)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 10.dp, bottom = 10.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xD9161B22))
-                    .border(1.dp, ElectricCyan.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
-                    .clickable {
-                        onUpdateConfig(config.copy(showPaymentSidePanels = false))
-                        lastInteractionTime = System.currentTimeMillis()
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.OpenInFull,
-                    contentDescription = "Expand Mirroring",
-                    tint = ElectricCyan,
-                    modifier = Modifier.size(14.dp)
+        // --- 2. Always-Accessible Payment QR Display (Left/Right Side Panels, Bottom Cards, or Persistent Dock) ---
+        when (qrPresentation) {
+            MirroringQrPresentation.SIDE_PANELS -> {
+                // LEFT SIDE: NayaPay QR Card
+                PaymentSidePanelCard(
+                    title = PaymentAccountConfig.NAYAPAY.providerName,
+                    holderName = PaymentAccountConfig.NAYAPAY.accountHolderName,
+                    phoneNumber = PaymentAccountConfig.NAYAPAY.phoneNumber,
+                    accountNo = PaymentAccountConfig.NAYAPAY.iban,
+                    accentColor = Color(PaymentAccountConfig.NAYAPAY.accentColorHex),
+                    qrDrawableId = R.drawable.qr_nayapay,
+                    maxWidthDp = sideMargin - 4f,
+                    onClick = { isPaymentDialogOpen = true },
+                    modifier = Modifier.align(Alignment.CenterStart)
                 )
-                Text(
-                    text = "Expand Mirroring",
-                    color = TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
+
+                // RIGHT SIDE: Easypaisa QR Card
+                PaymentSidePanelCard(
+                    title = PaymentAccountConfig.EASYPAISA.providerName,
+                    holderName = PaymentAccountConfig.EASYPAISA.accountHolderName,
+                    phoneNumber = PaymentAccountConfig.EASYPAISA.phoneNumber,
+                    accountNo = PaymentAccountConfig.EASYPAISA.iban,
+                    accentColor = Color(PaymentAccountConfig.EASYPAISA.accentColorHex),
+                    qrDrawableId = R.drawable.qr_easypaisa,
+                    maxWidthDp = sideMargin - 4f,
+                    onClick = { isPaymentDialogOpen = true },
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
+
+                // 1-Tap Expand Mirroring Button (switches to compact Persistent QR Dock so QRs stay accessible)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 10.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xD9161B22))
+                        .border(1.dp, ElectricCyan.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                        .clickable {
+                            onUpdateConfig(config.copy(showPaymentSidePanels = false))
+                            lastInteractionTime = System.currentTimeMillis()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = "Expand Mirroring",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Expand Mirroring",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            MirroringQrPresentation.BOTTOM_CARDS -> {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(minOf(bottomMargin, 220f).dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PaymentQrCard(
+                        account = PaymentAccountConfig.NAYAPAY,
+                        compact = true,
+                        showIban = false,
+                        onClick = { isPaymentDialogOpen = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    PaymentQrCard(
+                        account = PaymentAccountConfig.EASYPAISA,
+                        compact = true,
+                        showIban = false,
+                        onClick = { isPaymentDialogOpen = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            }
+
+            MirroringQrPresentation.PERSISTENT_DOCK -> {
+                PersistentMirroringQrDock(
+                    onOpenFullPayment = { isPaymentDialogOpen = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 10.dp, bottom = 10.dp)
                 )
             }
         }
@@ -458,7 +523,8 @@ fun MirroringScreen(
 @Composable
 private fun PaymentSidePanelCard(
     title: String,
-    subtitle: String,
+    holderName: String,
+    phoneNumber: String,
     accountNo: String,
     accentColor: Color,
     qrDrawableId: Int,
@@ -543,22 +609,38 @@ private fun PaymentSidePanelCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = subtitle,
+                    text = holderName,
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = TextPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
+                        fontSize = 9.5.sp,
+                        textAlign = TextAlign.Center
+                    ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = phoneNumber,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
                         textAlign = TextAlign.Center
                     ),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(accentColor.copy(alpha = 0.22f))
+                        .border(1.dp, accentColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
                 )
                 Text(
                     text = accountNo,
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = accentColor,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                         textAlign = TextAlign.Center
                     ),
                     maxLines = 1,

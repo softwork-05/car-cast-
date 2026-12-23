@@ -32,6 +32,7 @@ class AutoUpdateWorker(
         const val NOTIFICATION_ID_UPDATE_READY = 2001
         const val NOTIFICATION_ID_UPDATE_AVAILABLE = 2002
         private const val WORK_NAME_PERIODIC = "carcast_periodic_update_check"
+        private const val PREF_LAST_NOTIFIED_VERSION_CODE = "last_notified_version_code"
 
         fun schedulePeriodic(context: Context) {
             val prefs = context.getSharedPreferences("carcast_prefs", Context.MODE_PRIVATE)
@@ -44,7 +45,7 @@ class AutoUpdateWorker(
                 .build()
 
             val periodicRequest = PeriodicWorkRequestBuilder<AutoUpdateWorker>(
-                24, TimeUnit.HOURS
+                6, TimeUnit.HOURS
             )
                 .setConstraints(constraints)
                 .build()
@@ -54,7 +55,7 @@ class AutoUpdateWorker(
                 ExistingPeriodicWorkPolicy.KEEP,
                 periodicRequest
             )
-            Log.i(TAG, "Scheduled periodic update check with WorkManager (24h interval, wifiOnly=$wifiOnly)")
+            Log.i(TAG, "Scheduled periodic update check with WorkManager (6h interval, wifiOnly=$wifiOnly)")
         }
 
         fun checkNow(context: Context) {
@@ -99,24 +100,45 @@ class AutoUpdateWorker(
                 UpdateStatus.READY_TO_INSTALL -> {
                     Log.i(TAG, "Downloaded update is ready for installation: v${update.latestVersionName}")
                     val apkFile = update.downloadedApkFile ?: File(context.cacheDir, "updates/CarCastMirror_update.apk")
-                    if (apkFile.exists()) {
+                    val lastNotified = prefs.getLong(PREF_LAST_NOTIFIED_VERSION_CODE, 0L)
+                    if (apkFile.exists() && updateManager.verifyApk(apkFile) &&
+                        GitHubUpdateManager.shouldNotifyForVersion(
+                            latestVersionCode = update.latestVersionCode,
+                            lastNotifiedVersionCode = lastNotified,
+                            installedVersionCode = update.installedVersionCode
+                        )
+                    ) {
                         showUpdateReadyNotification(update.latestVersionName, apkFile, updateManager)
+                        prefs.edit().putLong(PREF_LAST_NOTIFIED_VERSION_CODE, update.latestVersionCode).apply()
                     }
                 }
 
                 UpdateStatus.UPDATE_AVAILABLE -> {
                     Log.i(TAG, "Update available: v${update.latestVersionName} (code ${update.latestVersionCode})")
+                    val lastNotified = prefs.getLong(PREF_LAST_NOTIFIED_VERSION_CODE, 0L)
+                    val shouldNotify = GitHubUpdateManager.shouldNotifyForVersion(
+                        latestVersionCode = update.latestVersionCode,
+                        lastNotifiedVersionCode = lastNotified,
+                        installedVersionCode = update.installedVersionCode
+                    )
                     if (autoDownload) {
                         Log.i(TAG, "Auto-downloading update APK in background...")
                         val dlResult = updateManager.downloadApk(update.downloadUrl)
                         dlResult.onSuccess { apkFile ->
-                            showUpdateReadyNotification(update.latestVersionName, apkFile, updateManager)
+                            if (shouldNotify) {
+                                showUpdateReadyNotification(update.latestVersionName, apkFile, updateManager)
+                                prefs.edit().putLong(PREF_LAST_NOTIFIED_VERSION_CODE, update.latestVersionCode).apply()
+                            }
                         }.onFailure { err ->
                             Log.e(TAG, "Background APK download failed", err)
-                            showUpdateAvailableNotification(update.latestVersionName)
+                            if (shouldNotify) {
+                                showUpdateAvailableNotification(update.latestVersionName, update.releaseNotes)
+                                prefs.edit().putLong(PREF_LAST_NOTIFIED_VERSION_CODE, update.latestVersionCode).apply()
+                            }
                         }
-                    } else {
-                        showUpdateAvailableNotification(update.latestVersionName)
+                    } else if (shouldNotify) {
+                        showUpdateAvailableNotification(update.latestVersionName, update.releaseNotes)
+                        prefs.edit().putLong(PREF_LAST_NOTIFIED_VERSION_CODE, update.latestVersionCode).apply()
                     }
                 }
 
@@ -175,7 +197,7 @@ class AutoUpdateWorker(
         manager.notify(NOTIFICATION_ID_UPDATE_READY, notification)
     }
 
-    private fun showUpdateAvailableNotification(version: String) {
+    private fun showUpdateAvailableNotification(version: String, releaseNotes: String = "") {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra("OPEN_UPDATE_DIALOG", true)
@@ -187,10 +209,20 @@ class AutoUpdateWorker(
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         )
 
+        val shortNotes = releaseNotes.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+            ?.take(120)
+            ?: "Tap to view release notes and download safely."
+
         val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("CarCast Update Available")
-            .setContentText("CarCast Mirror v$version is now available. Tap to view.")
+            .setContentTitle("CarCast Update Available (v$version)")
+            .setContentText("v$version is available. Tap to view & update.")
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("CarCast Mirror v$version is ready to download.\n$shortNotes")
+            )
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)

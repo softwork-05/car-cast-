@@ -33,6 +33,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.carcast.mirror.R
+import com.carcast.mirror.model.PaymentAccountConfig
+import com.carcast.mirror.ui.components.PaymentQrCard
 import com.carcast.mirror.ui.theme.ElectricCyan
 import com.carcast.mirror.ui.theme.NeonGreen
 import com.carcast.mirror.ui.theme.ObsidianBg
@@ -158,22 +160,22 @@ fun PaymentDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 // Left: NayaPay Card
-                                PaymentMethodCard(
-                                    title = "NayaPay",
-                                    subtitle = "mustajab.512@nayapay",
-                                    accentColor = Color(0xFFFF5722),
-                                    qrDrawableId = R.drawable.qr_nayapay,
+                                PaymentQrCard(
+                                    account = PaymentAccountConfig.NAYAPAY,
+                                    compact = false,
+                                    showIban = true,
+                                    onClick = {},
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
                                 )
 
                                 // Right: Easypaisa Card
-                                PaymentMethodCard(
-                                    title = "easypaisa",
-                                    subtitle = "MUHAMMAD MUSTAJAB HAIDER",
-                                    accentColor = Color(0xFF00A859),
-                                    qrDrawableId = R.drawable.qr_easypaisa,
+                                PaymentQrCard(
+                                    account = PaymentAccountConfig.EASYPAISA,
+                                    compact = false,
+                                    showIban = true,
+                                    onClick = {},
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
@@ -188,24 +190,24 @@ fun PaymentDialog(
                                 verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                PaymentMethodCard(
-                                    title = "NayaPay",
-                                    subtitle = "mustajab.512@nayapay",
-                                    accentColor = Color(0xFFFF5722),
-                                    qrDrawableId = R.drawable.qr_nayapay,
+                                PaymentQrCard(
+                                    account = PaymentAccountConfig.NAYAPAY,
+                                    compact = false,
+                                    showIban = true,
+                                    onClick = {},
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(290.dp)
+                                        .height(320.dp)
                                 )
 
-                                PaymentMethodCard(
-                                    title = "easypaisa",
-                                    subtitle = "MUHAMMAD MUSTAJAB HAIDER",
-                                    accentColor = Color(0xFF00A859),
-                                    qrDrawableId = R.drawable.qr_easypaisa,
+                                PaymentQrCard(
+                                    account = PaymentAccountConfig.EASYPAISA,
+                                    compact = false,
+                                    showIban = true,
+                                    onClick = {},
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(290.dp)
+                                        .height(320.dp)
                                 )
                             }
                         }
